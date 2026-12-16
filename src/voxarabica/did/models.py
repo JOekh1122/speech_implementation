@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from pathlib import Path
+import shutil
+import tempfile
 from typing import Mapping, Sequence
+import zipfile
 
 import numpy as np
 
@@ -202,6 +206,41 @@ class LisanV2DialectIdentifier(_HuggingFaceAudioDIDBase):
             device=device,
             max_windows=max_windows,
         )
+
+
+def resolve_did_checkpoint(
+    search_roots: Sequence[Path | str],
+    target_dir: Path | str,
+    *,
+    dir_hint: str = "did_mhubert147",
+) -> Path:
+    """Locate an existing or zipped mHuBERT DID checkpoint and materialize it into target_dir."""
+    target = Path(target_dir)
+    if (target / "model.safetensors").exists():
+        return target
+
+    roots = [Path(r) for r in search_roots if Path(r).exists()]
+    for root in roots:
+        for cand in root.rglob("model.safetensors"):
+            if any(dir_hint in part for part in cand.parts):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(cand.parent, target, dirs_exist_ok=True)
+                return target
+
+    for root in roots:
+        for zpath in root.rglob(f"*{dir_hint}*.zip"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with zipfile.ZipFile(zpath) as zf:
+                    zf.extractall(tmpdir)
+                for cand in Path(tmpdir).rglob("model.safetensors"):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(cand.parent, target, dirs_exist_ok=True)
+                    return target
+
+    searched = ", ".join(str(r) for r in search_roots)
+    raise FileNotFoundError(
+        f"Could not find {dir_hint!r} checkpoint (model.safetensors or *{dir_hint}*.zip) under: {searched}"
+    )
 
 
 def classify_batch_lisan_v2(

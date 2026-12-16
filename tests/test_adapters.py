@@ -1,5 +1,8 @@
 """Tests for lazy GPU adapter helpers (logit aggregation, decoding config, chunk stitching)."""
 
+from pathlib import Path
+import zipfile
+
 import numpy as np
 import pytest
 
@@ -9,7 +12,11 @@ from voxarabica.asr.train import (
     sanitize_token_ids,
 )
 from voxarabica.asr.whisper_lora import DecodingConfig, stitch_chunk_transcripts
-from voxarabica.did.models import aggregate_window_logits, top_score_from_logits
+from voxarabica.did.models import (
+    aggregate_window_logits,
+    resolve_did_checkpoint,
+    top_score_from_logits,
+)
 from voxarabica.router import DialectCode
 
 
@@ -83,3 +90,31 @@ def test_top_score_from_logits_filters_unmapped_labels_without_msa_fallback():
     assert top.probability > 0.5
     with pytest.raises(ValueError):
         top_score_from_logits(np.array([1.0, 2.0]), {0: "UNKNOWN_A", 1: "UNKNOWN_B"})
+
+
+def test_resolve_did_checkpoint_copies_from_nested_dir_or_zip(tmp_path: Path):
+    input_root = tmp_path / "kaggle_input"
+    nested = input_root / "notebooke45221c3d0" / "checkpoints" / "did_mhubert147" / "best"
+    nested.mkdir(parents=True)
+    (nested / "model.safetensors").write_bytes(b"weights")
+    (nested / "config.json").write_text("{}", encoding="utf-8")
+
+    target_from_dir = tmp_path / "work_dir" / "checkpoints" / "did_mhubert147" / "best"
+    resolved = resolve_did_checkpoint([input_root], target_from_dir)
+    assert resolved == target_from_dir
+    assert (target_from_dir / "model.safetensors").read_bytes() == b"weights"
+
+    zip_root = tmp_path / "kaggle_zip"
+    zip_root.mkdir()
+    zip_path = zip_root / "did_mhubert147_best.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("kaggle/working/checkpoints/did_mhubert147/best/model.safetensors", b"zipweights")
+        zf.writestr("kaggle/working/checkpoints/did_mhubert147/best/config.json", "{}")
+
+    target_from_zip = tmp_path / "work_zip" / "checkpoints" / "did_mhubert147" / "best"
+    resolved_zip = resolve_did_checkpoint([zip_root], target_from_zip)
+    assert resolved_zip == target_from_zip
+    assert (target_from_zip / "model.safetensors").read_bytes() == b"zipweights"
+
+    with pytest.raises(FileNotFoundError):
+        resolve_did_checkpoint([tmp_path / "empty"], tmp_path / "missing" / "best")
