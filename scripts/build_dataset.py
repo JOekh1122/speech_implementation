@@ -15,10 +15,13 @@ import time
 from typing import Any, Iterable
 
 from voxarabica.data.splits import (
+    ShardRowGroup,
     assign_speaker_disjoint_splits,
     collect_balanced_dialects,
+    discover_hf_dialect_row_groups,
     discover_hf_dialect_shards,
-    merge_dialect_shard_maps,
+    iter_hf_row_group_rows,
+    merge_dialect_location_maps,
     stream_adi20,
     stream_casablanca_benchmark,
     stream_fleurs_ar,
@@ -56,6 +59,41 @@ def _normalize_rows_strict(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if norm:
             cleaned.append({**r, "text": norm})
     return cleaned
+
+
+def _collect_from_row_group_map(
+    loc_map: dict[str, list[ShardRowGroup]],
+    *,
+    hours_per_dialect: float,
+    max_adjacent_groups: int = 4,
+    require_text: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    ordered_dialects = [d for d in sorted(loc_map.keys()) if loc_map[d]]
+    for idx, dialect_code in enumerate(ordered_dialects, start=1):
+        t0 = time.perf_counter()
+        d_enum = DialectCode(dialect_code)
+        locs = loc_map[dialect_code]
+        rg_stream = iter_hf_row_group_rows(locs, max_adjacent_groups=max_adjacent_groups)
+        res = collect_balanced_dialects(
+            rg_stream,
+            hours_per_dialect=hours_per_dialect,
+            target_dialects=[d_enum],
+            require_multi_dialect=False,
+            max_scan_rows=20_000,
+            require_text=require_text,
+        )
+        rows = res.get(dialect_code, [])
+        buckets[dialect_code] = rows
+        hrs = sum(float(r.get("duration_sec", 0.0)) for r in rows) / 3600.0
+        dt = time.perf_counter() - t0
+        rg_tag = locs[0].row_group
+        print(
+            f"  [{idx}/{len(ordered_dialects)}] {dialect_code}: {len(rows)} rows ({hrs:.2f}h) "
+            f"in {dt:.1f}s (rg={rg_tag})",
+            flush=True,
+        )
+    return buckets
 
 
 def _collect_from_shard_map(
@@ -137,30 +175,33 @@ def main() -> None:
     if args.task == "did":
         all_targets = list(DialectCode)
         print("Probing ArabicSpeech/ADI17 (all 40 train shards) + ArabicSpeech/ADI20...", flush=True)
-        adi17_map = discover_hf_dialect_shards(
+        adi17_map = discover_hf_dialect_row_groups(
             "ArabicSpeech/ADI17",
             split_keyword="train",
             target_dialects=all_targets,
-            shards_per_dialect=1,
+            locations_per_dialect=1,
             max_probes=40,
         )
         missing_targets = [d for d in all_targets if d.value not in adi17_map]
-        adi20_map = discover_hf_dialect_shards(
+        adi20_map = discover_hf_dialect_row_groups(
             "ArabicSpeech/ADI20",
             split_keyword="train",
             target_dialects=missing_targets or all_targets,
-            shards_per_dialect=1,
+            locations_per_dialect=1,
             max_probes=45,
         )
-        combined_map = merge_dialect_shard_maps(adi17_map, adi20_map, shards_per_dialect=1)
+        combined_map = merge_dialect_location_maps(adi17_map, adi20_map, locations_per_dialect=1)
         print(
             f"Combined ADI17+ADI20 coverage ({len(combined_map)} dialects): "
             f"{sorted(combined_map.keys())}",
             flush=True,
         )
         buckets = (
-            _collect_from_shard_map(
-                combined_map, hours_per_dialect=args.hours_per_dialect, require_text=False
+            _collect_from_row_group_map(
+                combined_map,
+                hours_per_dialect=args.hours_per_dialect,
+                max_adjacent_groups=4,
+                require_text=False,
             )
             if len(combined_map) >= 2
             else {}

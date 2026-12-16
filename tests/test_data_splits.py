@@ -5,11 +5,15 @@ import pytest
 
 from voxarabica.data.augment import add_gaussian_noise_snr, speed_perturb
 from voxarabica.data.splits import (
+    ShardRowGroup,
+    adjacent_row_group_order,
     assign_speaker_disjoint_splits,
     build_balanced_pool,
     cap_by_duration,
     collect_balanced_dialects,
+    merge_dialect_location_maps,
     merge_dialect_shard_maps,
+    select_dialect_row_groups,
     select_dialect_shards,
     strided_probe_order,
 )
@@ -181,4 +185,47 @@ def test_merge_dialect_shard_maps_combines_adi17_and_adi20_without_overfilling()
         "MOR": ["hf://adi17/mor.parquet"],
         "MSA": ["hf://adi20/msa.parquet"],
         "BAH": ["hf://adi20/bah.parquet"],
+    }
+
+
+def test_adjacent_row_group_order_radiates_within_bounds():
+    assert adjacent_row_group_order(0, 5, max_groups=4) == [0, 1, 2, 3]
+    assert adjacent_row_group_order(4, 5, max_groups=4) == [4, 3, 2, 1]
+    assert adjacent_row_group_order(18, 24, max_groups=4) == [18, 19, 17, 20]
+    assert adjacent_row_group_order(0, 0, max_groups=4) == []
+
+
+def test_select_dialect_row_groups_records_exact_row_group_and_skips_missing():
+    paths = ["s0.parquet", "s1.parquet"]
+    probes = {
+        "s0.parquet": {0: {"ALG"}, 12: {"EGY"}, 23: {"IRA"}},
+        "s1.parquet": {0: {"MOR"}},
+    }
+
+    selected = select_dialect_row_groups(
+        paths,
+        lambda p: probes[p],
+        target_dialects=[DialectCode.ALG, DialectCode.EGY, DialectCode.IRQ, DialectCode.OMA],
+        locations_per_dialect=1,
+        max_probes=10,
+    )
+
+    assert selected == {
+        "ALG": [ShardRowGroup("s0.parquet", 0)],
+        "EGY": [ShardRowGroup("s0.parquet", 12)],
+        "IRQ": [ShardRowGroup("s0.parquet", 23)],
+    }
+    assert "OMA" not in selected
+
+
+def test_merge_dialect_location_maps_preserves_first_and_fills_missing():
+    m1 = {"EGY": [ShardRowGroup("hf://adi17/0.parquet", 5)]}
+    m2 = {
+        "EGY": [ShardRowGroup("hf://adi20/0.parquet", 0)],
+        "MSA": [ShardRowGroup("hf://adi20/102.parquet", 0)],
+    }
+    merged = merge_dialect_location_maps(m1, m2, locations_per_dialect=1)
+    assert merged == {
+        "EGY": [ShardRowGroup("hf://adi17/0.parquet", 5)],
+        "MSA": [ShardRowGroup("hf://adi20/102.parquet", 0)],
     }

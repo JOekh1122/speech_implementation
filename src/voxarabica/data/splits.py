@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 import io
 import random
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar
 
 from voxarabica.router import DialectCode, canonicalize_dialect
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class ShardRowGroup:
+    """Exact Parquet shard path + row-group index containing a target dialect."""
+
+    path: str
+    row_group: int
 
 
 def assign_speaker_disjoint_splits(
@@ -195,6 +204,174 @@ def merge_dialect_shard_maps(
                 if path not in merged[dialect]:
                     merged[dialect].append(path)
     return {dialect: paths for dialect, paths in merged.items() if paths}
+
+
+def adjacent_row_group_order(
+    start_rg: int,
+    num_row_groups: int,
+    *,
+    max_groups: int = 4,
+) -> list[int]:
+    """Return row-group indices radiating outward from start_rg within [0, num_row_groups)."""
+    if num_row_groups <= 0 or max_groups <= 0:
+        return []
+    clamped_start = min(max(0, start_rg), num_row_groups - 1)
+    order = [clamped_start]
+    step = 1
+    while len(order) < min(max_groups, num_row_groups):
+        added = False
+        if clamped_start + step < num_row_groups:
+            order.append(clamped_start + step)
+            added = True
+        if len(order) < min(max_groups, num_row_groups) and clamped_start - step >= 0:
+            order.append(clamped_start - step)
+            added = True
+        if not added:
+            break
+        step += 1
+    return order
+
+
+def select_dialect_row_groups(
+    shard_paths: Sequence[str],
+    probe_rg_fn: Callable[[str], Mapping[int, set[str]]],
+    *,
+    target_dialects: Iterable[DialectCode] | None = None,
+    locations_per_dialect: int = 1,
+    max_probes: int = 45,
+    stride_buckets: int = 25,
+) -> dict[str, list[ShardRowGroup]]:
+    """Probe strided shards and record exact (path, row_group) locations per dialect."""
+    target_set = {d.value for d in target_dialects} if target_dialects is not None else None
+    selected: dict[str, list[ShardRowGroup]] = defaultdict(list)
+
+    for shard_path in strided_probe_order(shard_paths, stride_buckets=stride_buckets)[:max_probes]:
+        rg_map = probe_rg_fn(shard_path)
+        for rg_idx in sorted(rg_map.keys()):
+            for raw_label in rg_map[rg_idx]:
+                try:
+                    canon = canonicalize_dialect(raw_label).value
+                except ValueError:
+                    continue
+                if target_set is not None and canon not in target_set:
+                    continue
+                loc = ShardRowGroup(path=shard_path, row_group=rg_idx)
+                existing = selected.get(canon, ())
+                if len(existing) < locations_per_dialect and loc not in existing:
+                    selected[canon].append(loc)
+
+        if target_set is not None and all(
+            len(selected.get(d, ())) >= locations_per_dialect for d in target_set
+        ):
+            break
+
+    return {dialect: locs for dialect, locs in selected.items() if locs}
+
+
+def merge_dialect_location_maps(
+    *maps: Mapping[str, Sequence[ShardRowGroup]],
+    locations_per_dialect: int = 1,
+) -> dict[str, list[ShardRowGroup]]:
+    """Merge per-dialect ShardRowGroup maps across multiple corpora (e.g. ADI17 + ADI20)."""
+    merged: dict[str, list[ShardRowGroup]] = defaultdict(list)
+    for mapping in maps:
+        for dialect, locs in mapping.items():
+            for loc in locs:
+                if len(merged.get(dialect, ())) >= locations_per_dialect:
+                    break
+                if loc not in merged.get(dialect, ()):
+                    merged[dialect].append(loc)
+    return {dialect: locs for dialect, locs in merged.items() if locs}
+
+
+def discover_hf_dialect_row_groups(
+    repo_id: str,
+    *,
+    split_keyword: str = "train",
+    target_dialects: Iterable[DialectCode] | None = None,
+    locations_per_dialect: int = 1,
+    max_probes: int = 45,
+) -> dict[str, list[ShardRowGroup]]:
+    """Probe Parquet metadata and row groups to pinpoint exact dialect locations."""
+    from huggingface_hub import HfFileSystem
+    import pyarrow.parquet as pq
+
+    fs = HfFileSystem()
+    all_parquets = sorted(fs.glob(f"datasets/{repo_id}/**/*.parquet"))
+    if split_keyword:
+        filtered = [p for p in all_parquets if f"/{split_keyword}" in p or f"{split_keyword}-" in p]
+        if filtered:
+            all_parquets = filtered
+    if all_parquets:
+        print(
+            f"Found {len(all_parquets)} Parquet shards for {repo_id} "
+            f"(sample: {all_parquets[0]})",
+            flush=True,
+        )
+
+    warned_error = False
+    check_multi_rg = len(all_parquets) <= 50
+
+    def _probe(path: str) -> dict[int, set[str]]:
+        nonlocal warned_error
+        for attempt, delay in enumerate((0.15, 2.0, 5.0)):
+            time.sleep(delay)
+            try:
+                with fs.open(path, "rb") as fh:
+                    pf = pq.ParquetFile(fh)
+                    cols = set(pf.schema_arrow.names)
+                    col = "dialect" if "dialect" in cols else ("label" if "label" in cols else None)
+                    if col is None:
+                        return {}
+                    rg_indices = [0]
+                    if check_multi_rg and pf.num_row_groups > 1:
+                        rg_indices.extend([pf.num_row_groups // 2, pf.num_row_groups - 1])
+                    out: dict[int, set[str]] = {}
+                    for rg in sorted(set(rg_indices)):
+                        table = pf.read_row_group(rg, columns=[col])
+                        vals = {str(v) for v in table.column(col).to_pylist() if v is not None}
+                        if vals:
+                            out[rg] = vals
+                    return out
+            except Exception as exc:
+                if attempt == 2 and not warned_error:
+                    print(f"Warning: Parquet probe failed for {path}: {exc}", flush=True)
+                    warned_error = True
+        return {}
+
+    selected = select_dialect_row_groups(
+        all_parquets,
+        _probe,
+        target_dialects=target_dialects,
+        locations_per_dialect=locations_per_dialect,
+        max_probes=max_probes,
+    )
+    return {
+        dialect: [ShardRowGroup(path=f"hf://{loc.path}", row_group=loc.row_group) for loc in locs]
+        for dialect, locs in selected.items()
+    }
+
+
+def iter_hf_row_group_rows(
+    locations: Sequence[ShardRowGroup],
+    *,
+    max_adjacent_groups: int = 4,
+) -> Iterator[dict[str, Any]]:
+    """Yield rows directly from target Parquet row groups without reading earlier groups."""
+    from huggingface_hub import HfFileSystem
+    import pyarrow.parquet as pq
+
+    fs = HfFileSystem()
+    for loc in locations:
+        fs_path = loc.path.removeprefix("hf://")
+        with fs.open(fs_path, "rb") as fh:
+            pf = pq.ParquetFile(fh)
+            for rg in adjacent_row_group_order(
+                loc.row_group, pf.num_row_groups, max_groups=max_adjacent_groups
+            ):
+                table = pf.read_row_group(rg)
+                for row in table.to_pylist():
+                    yield row
 
 
 def discover_hf_dialect_shards(
