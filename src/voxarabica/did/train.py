@@ -7,7 +7,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from voxarabica.did.freeze_thaw import FreezeThawController, compute_dynamic_batch_size
+from voxarabica.did.freeze_thaw import (
+    FreezeThawController,
+    TrainingStage,
+    compute_dynamic_batch_size,
+)
 
 
 @dataclass(frozen=True)
@@ -18,13 +22,14 @@ class DIDTrainConfig:
     output_dir: Path = Path("checkpoints/did_mhubert147")
     freeze_steps: int = 192
     thaw_depth: int = 2
-    learning_rate: float = 6e-4
+    learning_rate: float = 5e-5
     target_batch_sec: float = 75.0
     window_sec: float = 4.69
-    max_steps: int = 5000
+    max_steps: int = 3000
     eval_steps: int = 250
-    warmup_steps: int = 200
+    warmup_steps: int = 150
     weight_decay: float = 0.01
+    max_grad_norm: float = 1.0
     seed: int = 42
 
 
@@ -60,7 +65,14 @@ def build_freeze_thaw_callback(
 
     class _FreezeThawTrainerCallback(TrainerCallback):
         def on_step_begin(self, args, state, control, **kwargs):  # type: ignore[override]
-            controller.on_step_begin(state.global_step)
+            prev = controller.stage
+            curr = controller.on_step_begin(state.global_step)
+            if prev is TrainingStage.FROZEN and curr is TrainingStage.THAWED:
+                print(
+                    f"[FreezeThaw] Step {state.global_step}: Thawed encoder layers "
+                    f"{thaw_depth}..{len(encoder_layers) - 1}",
+                    flush=True,
+                )
             return control
 
     return _FreezeThawTrainerCallback()
@@ -119,6 +131,8 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
     batch_size = compute_dynamic_batch_size(
         config.window_sec, target_batch_sec=config.target_batch_sec, multiple_of=4
     )
+    per_device_bs = min(batch_size, 8)
+    grad_accum = max(1, batch_size // per_device_bs)
 
     def _compute_metrics(eval_pred: Any) -> dict[str, float]:
         logits, gold = eval_pred
@@ -137,12 +151,13 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     training_args = TrainingArguments(
         output_dir=str(out_dir),
-        per_device_train_batch_size=min(batch_size, 16),
-        per_device_eval_batch_size=min(batch_size, 16),
-        gradient_accumulation_steps=max(1, batch_size // 16),
+        per_device_train_batch_size=per_device_bs,
+        per_device_eval_batch_size=per_device_bs,
+        gradient_accumulation_steps=grad_accum,
         learning_rate=config.learning_rate,
         warmup_steps=config.warmup_steps,
         weight_decay=config.weight_decay,
+        max_grad_norm=config.max_grad_norm,
         max_steps=config.max_steps,
         eval_strategy="steps",
         eval_steps=config.eval_steps,
@@ -152,13 +167,20 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
         load_best_model_at_end=True,
         metric_for_best_model="macro_f1",
         greater_is_better=True,
-        fp16=torch.cuda.is_available(),
+        fp16=False,
         logging_steps=50,
         remove_unused_columns=False,
         seed=config.seed,
         report_to="none",
     )
 
+    # Register ALL model parameters in AdamW BEFORE FreezeThawController locks Stage 1 layers,
+    # otherwise layers thawed at step freeze_steps would be missing from the optimizer!
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=config.learning_rate,
+        weight_decay=config.weight_decay,
+    )
     callback = build_freeze_thaw_callback(
         model, freeze_steps=config.freeze_steps, thaw_depth=config.thaw_depth
     )
@@ -170,6 +192,7 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
         data_collator=_collate,
         processing_class=extractor,
         compute_metrics=_compute_metrics,
+        optimizers=(optimizer, None),
         callbacks=[callback, EarlyStoppingCallback(early_stopping_patience=5)],
     )
     trainer.train()

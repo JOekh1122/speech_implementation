@@ -15,8 +15,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("checkpoints/did_mhubert147"))
     parser.add_argument("--freeze-steps", type=int, default=192)
     parser.add_argument("--thaw-depth", type=int, default=2)
-    parser.add_argument("--learning-rate", type=float, default=6e-4)
-    parser.add_argument("--max-steps", type=int, default=5000)
+    parser.add_argument("--learning-rate", type=float, default=5e-5)
+    parser.add_argument("--max-steps", type=int, default=3000)
     args = parser.parse_args()
 
     from datasets import load_from_disk
