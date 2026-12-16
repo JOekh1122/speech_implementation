@@ -155,3 +155,55 @@ class LisanV2DialectIdentifier(_HuggingFaceAudioDIDBase):
             device=device,
             max_windows=max_windows,
         )
+
+
+def classify_batch_lisan_v2(
+    waveforms_16k: Sequence[np.ndarray],
+    *,
+    did_model: LisanV2DialectIdentifier | None = None,
+    model_id: str = "masterofaudio2077/Lisan_v2_Dialect_Classification",
+    batch_size: int = 32,
+    max_sec: float = 6.0,
+    device: str | None = None,
+) -> list[DialectScore]:
+    """Classify a batch of 16 kHz mono waveforms using Lisan v2 on GPU/CPU."""
+    if not waveforms_16k:
+        return []
+    import torch
+
+    identifier = did_model or LisanV2DialectIdentifier(model_id=model_id, device=device)
+    identifier._ensure_loaded()
+    assert identifier._extractor is not None and identifier._model is not None and identifier._device is not None
+
+    target_sr = getattr(identifier._extractor, "sampling_rate", 16_000)
+    max_samples = max(1, round(max_sec * target_sr))
+    id2label = identifier._model.config.id2label
+
+    results: list[DialectScore] = []
+    for start in range(0, len(waveforms_16k), batch_size):
+        batch_waves = [
+            np.asarray(w, dtype=np.float32)[:max_samples]
+            for w in waveforms_16k[start : start + batch_size]
+        ]
+        inputs = identifier._extractor(
+            batch_waves,
+            sampling_rate=target_sr,
+            padding=True,
+            return_attention_mask=True,
+            return_tensors="pt",
+        )
+        inputs = {k: v.to(identifier._device) for k, v in inputs.items()}
+        with torch.inference_mode():
+            logits = identifier._model(**inputs).logits.detach().cpu().numpy()
+
+        for row_logits in logits:
+            probs = _softmax(np.asarray(row_logits, dtype=np.float64))
+            top_idx = int(np.argmax(probs))
+            raw_lbl = id2label.get(top_idx) if top_idx in id2label else id2label.get(str(top_idx), "MSA")
+            try:
+                canon = canonicalize_dialect(str(raw_lbl))
+            except ValueError:
+                canon = DialectCode.MSA
+            results.append(DialectScore(dialect=canon, probability=float(probs[top_idx])))
+
+    return results

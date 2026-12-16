@@ -15,7 +15,7 @@ def main() -> None:
     parser.add_argument("--base-model", default="openai/whisper-large-v3-turbo")
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--lora-r", type=int, default=32)
-    parser.add_argument("--max-steps", type=int, default=3000)
+    parser.add_argument("--max-steps", type=int, default=1500)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     args = parser.parse_args()
 

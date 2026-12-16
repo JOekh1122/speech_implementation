@@ -9,7 +9,7 @@ import random
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar
 
-from voxarabica.router import DialectCode, canonicalize_dialect
+from voxarabica.router import DialectCode, DialectScore, canonicalize_dialect
 
 T = TypeVar("T")
 
@@ -584,3 +584,42 @@ def stream_casablanca_benchmark(dialect: str, *, split: str = "test") -> Any:
         raise ValueError("UBC-NLP/Casablanca only publishes 'validation' and 'test' splits")
     ds = load_dataset("UBC-NLP/Casablanca", dialect, split=split, streaming=True)
     return ds.cast_column("audio", Audio(decode=False))
+
+
+def select_confident_dialect_rows(
+    rows: Sequence[Mapping[str, Any]],
+    predictions: Sequence[DialectScore],
+    *,
+    min_confidence: float = 0.80,
+    hours_per_dialect: float = 10.0,
+    target_dialects: Iterable[DialectCode] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Filter rows by DID confidence and cap each dialect at hours_per_dialect."""
+    if len(rows) != len(predictions):
+        raise ValueError("rows and predictions must have the same length")
+    if hours_per_dialect <= 0:
+        raise ValueError("hours_per_dialect must be positive")
+
+    target_set = {d.value for d in target_dialects} if target_dialects is not None else None
+    max_sec = hours_per_dialect * 3600.0
+    buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    acc_sec: dict[str, float] = defaultdict(float)
+
+    for row, pred in zip(rows, predictions):
+        if pred.probability < min_confidence:
+            continue
+        code = pred.dialect.value
+        if target_set is not None and code not in target_set:
+            continue
+        if acc_sec[code] >= max_sec:
+            continue
+        dur = extract_audio_duration_sec(row)
+        if dur <= 0:
+            continue
+        item = dict(row)
+        item["dialect"] = code
+        item["duration_sec"] = dur
+        buckets[code].append(item)
+        acc_sec[code] += dur
+
+    return dict(buckets)

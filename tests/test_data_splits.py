@@ -13,11 +13,12 @@ from voxarabica.data.splits import (
     collect_balanced_dialects,
     merge_dialect_location_maps,
     merge_dialect_shard_maps,
+    select_confident_dialect_rows,
     select_dialect_row_groups,
     select_dialect_shards,
     strided_probe_order,
 )
-from voxarabica.router import DialectCode
+from voxarabica.router import DialectCode, DialectScore
 
 
 def test_speaker_disjoint_splits_never_leak_speakers_across_partitions():
@@ -229,3 +230,29 @@ def test_merge_dialect_location_maps_preserves_first_and_fills_missing():
         "EGY": [ShardRowGroup("hf://adi17/0.parquet", 5)],
         "MSA": [ShardRowGroup("hf://adi20/102.parquet", 0)],
     }
+
+
+def test_select_confident_dialect_rows_filters_low_confidence_and_caps_hours():
+    rows = [
+        {"id": "1", "duration_sec": 1800.0},
+        {"id": "2", "duration_sec": 1800.0},
+        {"id": "3", "duration_sec": 1800.0},
+        {"id": "4", "duration_sec": 1800.0},
+    ]
+    preds = [
+        DialectScore(DialectCode.EGY, 0.91),
+        DialectScore(DialectCode.EGY, 0.75),  # below 0.80 -> dropped
+        DialectScore(DialectCode.EGY, 0.88),  # fills 1.0h cap
+        DialectScore(DialectCode.MOR, 0.85),
+    ]
+
+    out = select_confident_dialect_rows(
+        rows,
+        preds,
+        min_confidence=0.80,
+        hours_per_dialect=0.5,
+        target_dialects=[DialectCode.EGY, DialectCode.MOR],
+    )
+
+    assert [r["id"] for r in out["EGY"]] == ["1"]
+    assert [r["id"] for r in out["MOR"]] == ["4"]

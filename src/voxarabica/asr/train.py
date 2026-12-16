@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 from typing import Any
@@ -22,18 +22,19 @@ class ASRLoraTrainConfig:
     lora_dropout: float = 0.05
     target_modules: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "out_proj")
     learning_rate: float = 1e-4
-    warmup_steps: int = 500
-    max_steps: int = 3000
+    warmup_steps: int = 200
+    max_steps: int = 1500
     eval_steps: int = 250
-    per_device_batch_size: int = 8
-    gradient_accumulation_steps: int = 2
+    per_device_batch_size: int = 4
+    gradient_accumulation_steps: int = 4
     early_stopping_patience: int = 5
     apply_spec_augment: bool = True
     seed: int = 42
 
 
 def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -> Path:
-    """Fine-tune one compact Whisper LoRA adapter and monitor validation WER."""
+    """Fine-tune one compact Whisper LoRA adapter with on-the-fly mel extraction."""
+    from datasets import Audio
     import jiwer
     import numpy as np
     from peft import LoraConfig, get_peft_model
@@ -70,24 +71,30 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
     model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
-    def _prepare(batch: dict[str, Any]) -> dict[str, Any]:
-        arrays = [np.asarray(a["array"], dtype=np.float32) for a in batch["audio"]]
-        rates = [int(a["sampling_rate"]) for a in batch["audio"]]
-        feats = [
-            processor.feature_extractor(arr, sampling_rate=sr).input_features[0]
-            for arr, sr in zip(arrays, rates)
-        ]
-        texts = [normalize_arabic(str(t), mode=NormalizationMode.STRICT) for t in batch["text"]]
-        labels = processor.tokenizer(texts, truncation=True, max_length=448).input_ids
-        return {"input_features": feats, "labels": labels}
-
-    train_proc = train_ds.map(_prepare, batched=True, remove_columns=train_ds.column_names)
-    val_proc = val_ds.map(_prepare, batched=True, remove_columns=val_ds.column_names)
+    train_cast = train_ds.cast_column("audio", Audio(sampling_rate=16_000))
+    val_cast = val_ds.cast_column("audio", Audio(sampling_rate=16_000))
 
     def _collate(features: list[dict[str, Any]]) -> dict[str, Any]:
-        input_feats = [{"input_features": f["input_features"]} for f in features]
+        input_feats = [
+            {
+                "input_features": processor.feature_extractor(
+                    np.asarray(f["audio"]["array"], dtype=np.float32),
+                    sampling_rate=int(f["audio"]["sampling_rate"]),
+                ).input_features[0]
+            }
+            for f in features
+        ]
         batch = processor.feature_extractor.pad(input_feats, return_tensors="pt")
-        label_feats = [{"input_ids": f["labels"]} for f in features]
+        label_feats = [
+            {
+                "input_ids": processor.tokenizer(
+                    normalize_arabic(str(f["text"]), mode=NormalizationMode.STRICT),
+                    truncation=True,
+                    max_length=448,
+                ).input_ids
+            }
+            for f in features
+        ]
         labels_batch = processor.tokenizer.pad(label_feats, return_tensors="pt")
         labels = labels_batch["input_ids"].masked_fill(labels_batch.attention_mask.ne(1), -100)
         if (labels[:, 0] == processor.tokenizer.bos_token_id).all().cpu().item():
@@ -145,8 +152,8 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
     trainer = Seq2SeqTrainer(
         model=model,
         args=args,
-        train_dataset=train_proc,
-        eval_dataset=val_proc,
+        train_dataset=train_cast,
+        eval_dataset=val_cast,
         data_collator=_collate,
         processing_class=processor.feature_extractor,
         compute_metrics=_compute_metrics,
