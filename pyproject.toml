@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voxarabica"
+version = "0.1.0"
+description = "Dialect-aware Arabic ASR with dual DID backends and confidence-gated Whisper LoRA routing."
+readme = "GLOSSARY.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "jiwer>=3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+ml = [
+  "torch>=2.1",
+  "torchaudio>=2.1",
+  "transformers>=4.45",
+  "peft>=0.12",
+  "accelerate>=0.34",
+  "datasets>=3.0",
+  "soundfile>=0.12",
+  "silero-vad>=5.1",
+  "gradio>=4.44",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

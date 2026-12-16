@@ -1,0 +1,68 @@
+"""Tests for speaker-disjoint splitting, duration capping, pooling, and augmentations."""
+
+import numpy as np
+import pytest
+
+from voxarabica.data.augment import add_gaussian_noise_snr, speed_perturb
+from voxarabica.data.splits import (
+    assign_speaker_disjoint_splits,
+    build_balanced_pool,
+    cap_by_duration,
+)
+
+
+def test_speaker_disjoint_splits_never_leak_speakers_across_partitions():
+    records = [
+        {"id": i, "speaker_id": f"spk_{i // 3}", "duration_sec": 5.0}
+        for i in range(60)  # 20 speakers, 3 utterances each
+    ]
+
+    splits = assign_speaker_disjoint_splits(records, train_ratio=0.7, val_ratio=0.15, seed=7)
+
+    train_spks = {r["speaker_id"] for r in splits["train"]}
+    val_spks = {r["speaker_id"] for r in splits["validation"]}
+    test_spks = {r["speaker_id"] for r in splits["test"]}
+
+    assert len(splits["train"]) + len(splits["validation"]) + len(splits["test"]) == 60
+    assert train_spks.isdisjoint(val_spks)
+    assert train_spks.isdisjoint(test_spks)
+    assert val_spks.isdisjoint(test_spks)
+
+
+def test_cap_by_duration_and_balanced_pool_respect_hour_budgets():
+    egy = [{"id": f"e{i}", "duration_sec": 1800.0} for i in range(6)]  # 3h
+    mor = [{"id": f"m{i}", "duration_sec": 1800.0} for i in range(4)]  # 2h
+
+    capped = cap_by_duration(egy, max_hours=1.0, seed=1)
+    assert sum(r["duration_sec"] for r in capped) == pytest.approx(3600.0)
+
+    pooled = build_balanced_pool({"EGY": egy, "MOR": mor}, hours_per_dialect=1.0, seed=1)
+    egy_sec = sum(r["duration_sec"] for r in pooled if r["dialect"] == "EGY")
+    mor_sec = sum(r["duration_sec"] for r in pooled if r["dialect"] == "MOR")
+    assert egy_sec == pytest.approx(3600.0)
+    assert mor_sec == pytest.approx(3600.0)
+
+
+def test_speed_perturb_changes_length_proportionally():
+    wave = np.sin(np.linspace(0, 10, 16_000, dtype=np.float32))
+
+    faster = speed_perturb(wave, factor=1.1)
+    slower = speed_perturb(wave, factor=0.9)
+
+    assert len(faster) == round(16_000 / 1.1)
+    assert len(slower) == round(16_000 / 0.9)
+    assert faster.dtype == np.float32
+    with pytest.raises(ValueError):
+        speed_perturb(wave, factor=0.0)
+
+
+def test_add_gaussian_noise_achieves_target_snr():
+    rng = np.random.default_rng(123)
+    t = np.linspace(0, 1, 16_000, endpoint=False, dtype=np.float32)
+    clean = np.sin(2 * np.pi * 440.0 * t).astype(np.float32)
+
+    noisy = add_gaussian_noise_snr(clean, snr_db=20.0, rng=rng)
+    noise_only = noisy - clean
+    measured_snr = 10.0 * np.log10(np.mean(clean**2) / np.mean(noise_only**2))
+
+    assert measured_snr == pytest.approx(20.0, abs=0.2)
