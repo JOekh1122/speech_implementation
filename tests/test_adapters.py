@@ -11,6 +11,7 @@ from voxarabica.asr.train import (
     build_whisper_lora_kwargs,
     cast_trainable_params_to_fp32,
     sanitize_token_ids,
+    whisper_base_dtype_name,
 )
 from voxarabica.asr.whisper_lora import DecodingConfig, stitch_chunk_transcripts
 from voxarabica.did.models import (
@@ -198,3 +199,8 @@ def test_asr_lora_train_config_t4_defaults_and_cast_trainable_params_to_fp32():
     assert fake._params[0].data.float_calls == 0
     assert fake._params[1].data.tag == "lora_a_fp32"
     assert fake._params[2].data.tag == "lora_b_fp32"
+
+
+def test_whisper_base_dtype_stays_fp32_on_cuda_for_generate_eval_compatibility():
+    assert whisper_base_dtype_name(use_cuda=True) == "float32"
+    assert whisper_base_dtype_name(use_cuda=False) == "float32"

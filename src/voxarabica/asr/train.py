@@ -36,6 +36,14 @@ class ASRLoraTrainConfig:
     seed: int = 42
 
 
+def whisper_base_dtype_name(use_cuda: bool) -> str:
+    """Return 'float32' so AMP fp16=True matches input/LoRA dtypes during evaluate()/generate()."""
+    # Loading frozen base in FP16 with FP32 LoRA/inputs crashes inside conv1 during generate()
+    # outside autocast; gradient checkpointing + batch_size=2 keeps FP32 base well within T4 VRAM.
+    _ = use_cuda
+    return "float32"
+
+
 def cast_trainable_params_to_fp32(model: Any) -> int:
     """Keep trainable LoRA weights in FP32 while frozen Whisper base stays FP16 for AMP stability."""
     cast_count = 0
@@ -85,10 +93,10 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
         config.base_model_id, language="arabic", task="transcribe"
     )
     use_cuda = torch.cuda.is_available()
-    # Load frozen base weights in FP16 on CUDA (~1.6 GB) and keep trainable LoRA params in FP32
+    base_dtype = getattr(torch, whisper_base_dtype_name(use_cuda))
     model = WhisperForConditionalGeneration.from_pretrained(
         config.base_model_id,
-        torch_dtype=torch.float16 if use_cuda else torch.float32,
+        torch_dtype=base_dtype,
         low_cpu_mem_usage=True,
     )
     model.generation_config.language = "arabic"
