@@ -48,7 +48,12 @@ def main() -> None:
     parser.add_argument(
         "--skip-whisper-smoke",
         action="store_true",
-        help="Skip the 2-step openai/whisper-tiny LoRA FP16 AMP smoke test.",
+        help="Skip the 2-step Whisper LoRA FP16 AMP smoke test.",
+    )
+    parser.add_argument(
+        "--whisper-smoke-model",
+        default="openai/whisper-large-v3-turbo",
+        help="Whisper checkpoint to smoke-test under T4 VRAM (defaults to the full target backbone).",
     )
     args = parser.parse_args()
 
@@ -106,11 +111,12 @@ def main() -> None:
         flush=True,
     )
 
-    # [5/5] 2-step Whisper LoRA + FP16 AMP + compute_metrics smoke test
+    # [5/5] 2-step Whisper LoRA + FP16 base + FP32 LoRA + gradient checkpointing smoke test
     if args.skip_whisper_smoke:
         print("[5/5] Whisper LoRA smoke test skipped (--skip-whisper-smoke)", flush=True)
     else:
         from datasets import Audio, Dataset
+        import torch
         from voxarabica.asr.train import ASRLoraTrainConfig, train_whisper_lora
 
         smoke_dir = Path("/tmp/whisper_smoke")
@@ -122,10 +128,13 @@ def main() -> None:
             for _ in range(4)
         ]
         smoke_ds = Dataset.from_list(smoke_rows).cast_column("audio", Audio(sampling_rate=16_000))
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
         try:
             train_whisper_lora(
                 ASRLoraTrainConfig(
-                    base_model_id="openai/whisper-tiny",
+                    base_model_id=args.whisper_smoke_model,
                     adapter_name="smoke",
                     output_dir=smoke_dir,
                     max_steps=2,
@@ -133,13 +142,22 @@ def main() -> None:
                     warmup_steps=0,
                     per_device_batch_size=2,
                     gradient_accumulation_steps=1,
+                    gradient_checkpointing=True,
                 ),
                 smoke_ds,
                 smoke_ds,
             )
         finally:
             shutil.rmtree(smoke_dir, ignore_errors=True)
-        print("[5/5] 2-step Whisper LoRA + FP16 AMP + compute_metrics smoke test OK", flush=True)
+        vram_note = (
+            f" (peak VRAM: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GiB)"
+            if torch.cuda.is_available()
+            else ""
+        )
+        print(
+            f"[5/5] 2-step {args.whisper_smoke_model} LoRA smoke test OK{vram_note}",
+            flush=True,
+        )
 
     print("ALL 5 PRE-FLIGHT CHECKS PASSED!", flush=True)
 

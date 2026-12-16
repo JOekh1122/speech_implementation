@@ -15,7 +15,11 @@ def main() -> None:
     parser.add_argument("--base-model", default="openai/whisper-large-v3-turbo")
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--lora-r", type=int, default=32)
-    parser.add_argument("--max-steps", type=int, default=1500)
+    parser.add_argument("--max-steps", type=int, default=600)
+    parser.add_argument("--eval-steps", type=int, default=150)
+    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     args = parser.parse_args()
 
@@ -29,7 +33,11 @@ def main() -> None:
         output_dir=out_dir,
         lora_r=args.lora_r,
         lora_alpha=args.lora_r * 2,
+        warmup_steps=args.warmup_steps,
         max_steps=args.max_steps,
+        eval_steps=args.eval_steps,
+        per_device_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.learning_rate,
     )
     adapter_dir = train_whisper_lora(cfg, ds["train"], ds["validation"])

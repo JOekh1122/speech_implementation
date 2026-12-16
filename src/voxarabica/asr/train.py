@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -24,14 +25,25 @@ class ASRLoraTrainConfig:
     lora_dropout: float = 0.05
     target_modules: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "out_proj")
     learning_rate: float = 1e-4
-    warmup_steps: int = 200
-    max_steps: int = 1500
-    eval_steps: int = 250
-    per_device_batch_size: int = 4
-    gradient_accumulation_steps: int = 4
-    early_stopping_patience: int = 5
+    warmup_steps: int = 100
+    max_steps: int = 600
+    eval_steps: int = 150
+    per_device_batch_size: int = 2
+    gradient_accumulation_steps: int = 8
+    early_stopping_patience: int = 3
     apply_spec_augment: bool = True
+    gradient_checkpointing: bool = True
     seed: int = 42
+
+
+def cast_trainable_params_to_fp32(model: Any) -> int:
+    """Keep trainable LoRA weights in FP32 while frozen Whisper base stays FP16 for AMP stability."""
+    cast_count = 0
+    for param in model.parameters():
+        if getattr(param, "requires_grad", False):
+            param.data = param.data.float()
+            cast_count += 1
+    return cast_count
 
 
 def build_whisper_lora_kwargs(config: ASRLoraTrainConfig) -> dict[str, Any]:
@@ -67,13 +79,17 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
         WhisperProcessor,
     )
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
     processor = WhisperProcessor.from_pretrained(
         config.base_model_id, language="arabic", task="transcribe"
     )
-    # Load FP32 base weights so AMP fp16=True keeps trainable LoRA parameters in FP32
+    use_cuda = torch.cuda.is_available()
+    # Load frozen base weights in FP16 on CUDA (~1.6 GB) and keep trainable LoRA params in FP32
     model = WhisperForConditionalGeneration.from_pretrained(
         config.base_model_id,
-        torch_dtype=torch.float32,
+        torch_dtype=torch.float16 if use_cuda else torch.float32,
+        low_cpu_mem_usage=True,
     )
     model.generation_config.language = "arabic"
     model.generation_config.task = "transcribe"
@@ -83,6 +99,9 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
 
     lora_cfg = LoraConfig(**build_whisper_lora_kwargs(config))
     model = get_peft_model(model, lora_cfg)
+    cast_trainable_params_to_fp32(model)
+    if config.gradient_checkpointing and hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
     model.print_trainable_parameters()
 
     train_cast = train_ds.cast_column("audio", Audio(sampling_rate=16_000))
@@ -157,7 +176,11 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
         load_best_model_at_end=True,
         metric_for_best_model="wer",
         greater_is_better=False,
-        fp16=torch.cuda.is_available(),
+        fp16=use_cuda,
+        gradient_checkpointing=config.gradient_checkpointing,
+        gradient_checkpointing_kwargs=(
+            {"use_reentrant": False} if config.gradient_checkpointing else None
+        ),
         max_grad_norm=1.0,
         logging_steps=50,
         seed=config.seed,
@@ -176,6 +199,9 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
         callbacks=[EarlyStoppingCallback(early_stopping_patience=config.early_stopping_patience)],
     )
     trainer.train()
+    if use_cuda:
+        peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
+        print(f"Peak CUDA VRAM allocated ({config.adapter_name}): {peak_gb:.2f} GiB", flush=True)
 
     adapter_dir = out_dir / "adapter"
     model.save_pretrained(str(adapter_dir))

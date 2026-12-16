@@ -9,6 +9,7 @@ import pytest
 from voxarabica.asr.train import (
     ASRLoraTrainConfig,
     build_whisper_lora_kwargs,
+    cast_trainable_params_to_fp32,
     sanitize_token_ids,
 )
 from voxarabica.asr.whisper_lora import DecodingConfig, stitch_chunk_transcripts
@@ -152,3 +153,48 @@ def test_prepare_model_inputs_moves_tensors_skips_lists_and_filters_forward_kwar
     kwargs_out = prepare_model_inputs(raw, "cuda", _kwargs_forward)
     assert set(kwargs_out.keys()) == {"input_features", "attention_mask", "audio_chunk_index"}
     assert kwargs_out["audio_chunk_index"] == [0, 1]
+
+
+def test_asr_lora_train_config_t4_defaults_and_cast_trainable_params_to_fp32():
+    cfg = ASRLoraTrainConfig()
+    assert cfg.per_device_batch_size == 2
+    assert cfg.gradient_accumulation_steps == 8
+    assert cfg.max_steps == 600
+    assert cfg.eval_steps == 150
+    assert cfg.warmup_steps == 100
+    assert cfg.early_stopping_patience == 3
+    assert cfg.gradient_checkpointing is True
+
+    class _FakeData:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.float_calls = 0
+
+        def float(self) -> "_FakeData":
+            self.float_calls += 1
+            return _FakeData(f"{self.tag}_fp32")
+
+    class _FakeParam:
+        def __init__(self, requires_grad: bool, tag: str) -> None:
+            self.requires_grad = requires_grad
+            self.data = _FakeData(tag)
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self._params = [
+                _FakeParam(False, "frozen"),
+                _FakeParam(True, "lora_a"),
+                _FakeParam(True, "lora_b"),
+            ]
+
+        def parameters(self):
+            return self._params
+
+    fake = _FakeModel()
+    cast_count = cast_trainable_params_to_fp32(fake)
+
+    assert cast_count == 2
+    assert fake._params[0].data.tag == "frozen"
+    assert fake._params[0].data.float_calls == 0
+    assert fake._params[1].data.tag == "lora_a_fp32"
+    assert fake._params[2].data.tag == "lora_b_fp32"
