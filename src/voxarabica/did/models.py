@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import inspect
 from pathlib import Path
 import shutil
 import tempfile
-from typing import Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import zipfile
 
 import numpy as np
@@ -27,6 +28,29 @@ def top_score_from_logits(
 ) -> DialectScore:
     """Return highest-probability canonical DialectScore for a single utterance logit vector."""
     return aggregate_window_logits([row_logits], id2label)[0]
+
+
+def prepare_model_inputs(
+    inputs: Mapping[str, Any],
+    device: str,
+    forward_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Move tensor values to device, keep non-tensors untouched, and filter unexpected kwargs."""
+    allowed_keys: set[str] | None = None
+    if forward_fn is not None:
+        try:
+            params = inspect.signature(forward_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if params and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            allowed_keys = set(params.keys())
+
+    prepared: dict[str, Any] = {}
+    for key, val in inputs.items():
+        if allowed_keys is not None and key not in allowed_keys:
+            continue
+        prepared[key] = val.to(device) if hasattr(val, "to") else val
+    return prepared
 
 
 def aggregate_window_logits(
@@ -123,7 +147,7 @@ class _HuggingFaceAudioDIDBase:
             return_attention_mask=True,
             return_tensors="pt",
         )
-        inputs = {k: v.to(self._device) for k, v in inputs.items()}
+        inputs = prepare_model_inputs(inputs, self._device, self._model.forward)
 
         with torch.inference_mode():
             logits = self._model(**inputs).logits.detach().cpu().numpy()
@@ -161,7 +185,7 @@ class _HuggingFaceAudioDIDBase:
                 return_attention_mask=True,
                 return_tensors="pt",
             )
-            inputs = {k: v.to(self._device) for k, v in inputs.items()}
+            inputs = prepare_model_inputs(inputs, self._device, self._model.forward)
             with torch.inference_mode():
                 logits = self._model(**inputs).logits.detach().cpu().numpy()
 

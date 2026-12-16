@@ -14,6 +14,7 @@ from voxarabica.asr.train import (
 from voxarabica.asr.whisper_lora import DecodingConfig, stitch_chunk_transcripts
 from voxarabica.did.models import (
     aggregate_window_logits,
+    prepare_model_inputs,
     resolve_did_checkpoint,
     top_score_from_logits,
 )
@@ -118,3 +119,36 @@ def test_resolve_did_checkpoint_copies_from_nested_dir_or_zip(tmp_path: Path):
 
     with pytest.raises(FileNotFoundError):
         resolve_did_checkpoint([tmp_path / "empty"], tmp_path / "missing" / "best")
+
+
+def test_prepare_model_inputs_moves_tensors_skips_lists_and_filters_forward_kwargs():
+    class _FakeTensor:
+        def __init__(self, data: object) -> None:
+            self.data = data
+            self.device = "cpu"
+
+        def to(self, device: str) -> "_FakeTensor":
+            moved = _FakeTensor(self.data)
+            moved.device = device
+            return moved
+
+    def _strict_forward(input_features, attention_mask=None):
+        return input_features, attention_mask
+
+    def _kwargs_forward(**kwargs):
+        return kwargs
+
+    raw = {
+        "input_features": _FakeTensor([1.0]),
+        "attention_mask": _FakeTensor([1]),
+        "audio_chunk_index": [0, 1],
+    }
+
+    strict_out = prepare_model_inputs(raw, "cuda", _strict_forward)
+    assert set(strict_out.keys()) == {"input_features", "attention_mask"}
+    assert strict_out["input_features"].device == "cuda"
+    assert strict_out["attention_mask"].device == "cuda"
+
+    kwargs_out = prepare_model_inputs(raw, "cuda", _kwargs_forward)
+    assert set(kwargs_out.keys()) == {"input_features", "attention_mask", "audio_chunk_index"}
+    assert kwargs_out["audio_chunk_index"] == [0, 1]
