@@ -9,6 +9,8 @@ from voxarabica.data.splits import (
     build_balanced_pool,
     cap_by_duration,
     collect_balanced_dialects,
+    select_dialect_shards,
+    strided_probe_order,
 )
 from voxarabica.router import DialectCode
 
@@ -105,3 +107,43 @@ def test_collect_balanced_dialects_raises_if_stream_has_only_one_dialect():
             hours_per_dialect=0.5,
             require_multi_dialect=True,
         )
+
+
+def test_strided_probe_order_covers_all_indices_evenly():
+    items = list(range(276))
+    ordered = strided_probe_order(items, stride_buckets=25)
+    assert len(ordered) == 276
+    assert set(ordered) == set(items)
+    # First 26 probes span the full 0..275 range rather than staying clustered at the front
+    assert max(ordered[:26]) >= 250
+
+
+def test_select_dialect_shards_finds_all_20_dialects_in_sorted_shards_with_few_probes():
+    dialects = [d.value for d in DialectCode]
+    # Build 276 sorted shards (~13-14 shards per dialect), mimicking ADI20 layout
+    shard_to_dialect: dict[str, set[str]] = {}
+    shard_paths: list[str] = []
+    for i in range(276):
+        d = dialects[min(len(dialects) - 1, (i * len(dialects)) // 276)]
+        p = f"datasets/ArabicSpeech/ADI20/data/train-{i:05d}-of-00276.parquet"
+        shard_paths.append(p)
+        shard_to_dialect[p] = {d}
+
+    probes = 0
+
+    def _fake_probe(path: str) -> set[str]:
+        nonlocal probes
+        probes += 1
+        return shard_to_dialect[path]
+
+    selected = select_dialect_shards(
+        shard_paths,
+        _fake_probe,
+        target_dialects=list(DialectCode),
+        shards_per_dialect=2,
+        max_probes=120,
+    )
+
+    assert len(selected) == 20
+    assert all(len(paths) == 2 for paths in selected.values())
+    assert probes <= 80

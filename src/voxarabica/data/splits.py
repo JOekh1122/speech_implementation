@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections import defaultdict
 import io
 import random
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 
 from voxarabica.router import DialectCode, canonicalize_dialect
+
+T = TypeVar("T")
 
 
 def assign_speaker_disjoint_splits(
@@ -127,6 +129,115 @@ def extract_audio_duration_sec(row: Mapping[str, Any], default_sec: float = 5.0)
         if arr is not None and sr:
             return float(len(arr)) / float(sr)
     return default_sec
+
+
+def strided_probe_order(items: Sequence[T], *, stride_buckets: int = 25) -> list[T]:
+    """Reorder items by striding evenly across buckets so sorted shards are sampled uniformly."""
+    n = len(items)
+    if n <= 1:
+        return list(items)
+    step = max(1, n // max(1, stride_buckets))
+    ordered: list[T] = []
+    seen: set[int] = set()
+    for offset in range(step):
+        for idx in range(offset, n, step):
+            if idx not in seen:
+                seen.add(idx)
+                ordered.append(items[idx])
+    return ordered
+
+
+def select_dialect_shards(
+    shard_paths: Sequence[str],
+    probe_dialects_fn: Callable[[str], set[str]],
+    *,
+    target_dialects: Iterable[DialectCode] | None = None,
+    shards_per_dialect: int = 2,
+    max_probes: int = 90,
+    stride_buckets: int = 25,
+) -> dict[str, list[str]]:
+    """Probe strided shards and collect up to shards_per_dialect paths per canonical dialect."""
+    target_set = {d.value for d in target_dialects} if target_dialects is not None else None
+    selected: dict[str, list[str]] = defaultdict(list)
+
+    for shard_path in strided_probe_order(shard_paths, stride_buckets=stride_buckets)[:max_probes]:
+        found = probe_dialects_fn(shard_path)
+        for raw_label in found:
+            try:
+                canon = canonicalize_dialect(raw_label).value
+            except ValueError:
+                continue
+            if target_set is not None and canon not in target_set:
+                continue
+            if len(selected[canon]) < shards_per_dialect and shard_path not in selected[canon]:
+                selected[canon].append(shard_path)
+
+        if target_set is not None and all(
+            len(selected[d]) >= shards_per_dialect for d in target_set
+        ):
+            break
+
+    return dict(selected)
+
+
+def discover_hf_dialect_shards(
+    repo_id: str,
+    *,
+    split_keyword: str = "train",
+    target_dialects: Iterable[DialectCode] | None = None,
+    shards_per_dialect: int = 2,
+    max_probes: int = 120,
+) -> dict[str, list[str]]:
+    """Read only the Parquet dialect column via HfFileSystem to locate per-dialect shards."""
+    from huggingface_hub import HfFileSystem
+    import pyarrow.parquet as pq
+
+    fs = HfFileSystem()
+    all_parquets = sorted(fs.glob(f"datasets/{repo_id}/**/*.parquet"))
+    if split_keyword:
+        filtered = [p for p in all_parquets if f"/{split_keyword}" in p or f"{split_keyword}-" in p]
+        if filtered:
+            all_parquets = filtered
+
+    def _probe(path: str) -> set[str]:
+        try:
+            with fs.open(path, "rb") as fh:
+                pf = pq.ParquetFile(fh)
+                cols = set(pf.schema_arrow.names)
+                col = "dialect" if "dialect" in cols else ("label" if "label" in cols else None)
+                if col is None:
+                    return set()
+                rg_indices = [0]
+                if pf.num_row_groups > 1:
+                    rg_indices.append(pf.num_row_groups - 1)
+                found: set[str] = set()
+                for rg in rg_indices:
+                    table = pf.read_row_group(rg, columns=[col])
+                    for val in table.column(col).to_pylist():
+                        if val is not None:
+                            found.add(str(val))
+                return found
+        except Exception:
+            return set()
+
+    selected = select_dialect_shards(
+        all_parquets,
+        _probe,
+        target_dialects=target_dialects,
+        shards_per_dialect=shards_per_dialect,
+        max_probes=max_probes,
+    )
+    return {dialect: [f"hf://{p}" for p in paths] for dialect, paths in selected.items()}
+
+
+def stream_parquet_shards(shard_urls: Sequence[str], *, decode_audio: bool = False) -> Any:
+    """Lazily stream only the given Parquet shard URLs."""
+    from datasets import Audio, load_dataset
+
+    ds = load_dataset("parquet", data_files=list(shard_urls), split="train", streaming=True)
+    if not decode_audio and "audio" in getattr(ds, "column_names", []):
+        ds = ds.cast_column("audio", Audio(decode=False))
+    return ds
 
 
 def collect_balanced_dialects(
