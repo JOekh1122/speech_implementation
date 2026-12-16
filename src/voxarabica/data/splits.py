@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import io
 import random
+import time
 from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 
 from voxarabica.router import DialectCode, canonicalize_dialect
@@ -173,11 +174,11 @@ def select_dialect_shards(
                 selected[canon].append(shard_path)
 
         if target_set is not None and all(
-            len(selected[d]) >= shards_per_dialect for d in target_set
+            len(selected.get(d, ())) >= shards_per_dialect for d in target_set
         ):
             break
 
-    return dict(selected)
+    return {dialect: paths for dialect, paths in selected.items() if paths}
 
 
 def discover_hf_dialect_shards(
@@ -185,8 +186,8 @@ def discover_hf_dialect_shards(
     *,
     split_keyword: str = "train",
     target_dialects: Iterable[DialectCode] | None = None,
-    shards_per_dialect: int = 2,
-    max_probes: int = 120,
+    shards_per_dialect: int = 1,
+    max_probes: int = 45,
 ) -> dict[str, list[str]]:
     """Read only the Parquet dialect column via HfFileSystem to locate per-dialect shards."""
     from huggingface_hub import HfFileSystem
@@ -198,27 +199,33 @@ def discover_hf_dialect_shards(
         filtered = [p for p in all_parquets if f"/{split_keyword}" in p or f"{split_keyword}-" in p]
         if filtered:
             all_parquets = filtered
+    if all_parquets:
+        print(
+            f"Found {len(all_parquets)} Parquet shards for {repo_id} "
+            f"(sample: {all_parquets[0]})",
+            flush=True,
+        )
+
+    warned_error = False
 
     def _probe(path: str) -> set[str]:
-        try:
-            with fs.open(path, "rb") as fh:
-                pf = pq.ParquetFile(fh)
-                cols = set(pf.schema_arrow.names)
-                col = "dialect" if "dialect" in cols else ("label" if "label" in cols else None)
-                if col is None:
-                    return set()
-                rg_indices = [0]
-                if pf.num_row_groups > 1:
-                    rg_indices.append(pf.num_row_groups - 1)
-                found: set[str] = set()
-                for rg in rg_indices:
-                    table = pf.read_row_group(rg, columns=[col])
-                    for val in table.column(col).to_pylist():
-                        if val is not None:
-                            found.add(str(val))
-                return found
-        except Exception:
-            return set()
+        nonlocal warned_error
+        for attempt, delay in enumerate((0.15, 2.0, 5.0)):
+            time.sleep(delay)
+            try:
+                with fs.open(path, "rb") as fh:
+                    pf = pq.ParquetFile(fh)
+                    cols = set(pf.schema_arrow.names)
+                    col = "dialect" if "dialect" in cols else ("label" if "label" in cols else None)
+                    if col is None:
+                        return set()
+                    table = pf.read_row_group(0, columns=[col])
+                    return {str(val) for val in table.column(col).to_pylist() if val is not None}
+            except Exception as exc:
+                if attempt == 2 and not warned_error:
+                    print(f"Warning: Parquet probe failed for {path}: {exc}", flush=True)
+                    warned_error = True
+        return set()
 
     selected = select_dialect_shards(
         all_parquets,

@@ -147,3 +147,19 @@ def test_select_dialect_shards_finds_all_20_dialects_in_sorted_shards_with_few_p
     assert len(selected) == 20
     assert all(len(paths) == 2 for paths in selected.values())
     assert probes <= 80
+
+
+def test_select_dialect_shards_excludes_undiscovered_target_dialects():
+    paths = ["s1.parquet", "s2.parquet"]
+    probe_map = {"s1.parquet": {"EGY"}, "s2.parquet": {"MOR"}}
+
+    selected = select_dialect_shards(
+        paths,
+        lambda p: probe_map[p],
+        target_dialects=[DialectCode.EGY, DialectCode.MOR, DialectCode.OMA],
+        shards_per_dialect=1,
+        max_probes=10,
+    )
+
+    assert selected == {"EGY": ["s1.parquet"], "MOR": ["s2.parquet"]}
+    assert "OMA" not in selected

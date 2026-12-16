@@ -62,8 +62,8 @@ def _collect_per_dialect_from_shards(
     *,
     target_dialects: Iterable[DialectCode],
     hours_per_dialect: float,
-    shards_per_dialect: int = 2,
-    max_probes: int = 120,
+    shards_per_dialect: int = 1,
+    max_probes: int = 45,
     require_text: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     targets = list(target_dialects)
@@ -84,7 +84,7 @@ def _collect_per_dialect_from_shards(
         return {}
 
     buckets: dict[str, list[dict[str, Any]]] = {}
-    ordered_dialects = sorted(shard_map.keys())
+    ordered_dialects = [d for d in sorted(shard_map.keys()) if shard_map[d]]
     for idx, dialect_code in enumerate(ordered_dialects, start=1):
         t0 = time.perf_counter()
         d_enum = DialectCode(dialect_code)
@@ -128,8 +128,8 @@ def main() -> None:
             "ArabicSpeech/ADI20",
             target_dialects=list(DialectCode),
             hours_per_dialect=args.hours_per_dialect,
-            shards_per_dialect=2,
-            max_probes=120,
+            shards_per_dialect=1,
+            max_probes=45,
             require_text=False,
         )
         if len(buckets) < 2:
