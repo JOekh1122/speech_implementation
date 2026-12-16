@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from voxarabica.preprocessing.normalize import NormalizationMode, normalize_arabic
 
 
@@ -32,11 +34,29 @@ class ASRLoraTrainConfig:
     seed: int = 42
 
 
+def build_whisper_lora_kwargs(config: ASRLoraTrainConfig) -> dict[str, Any]:
+    """Build PEFT LoraConfig kwargs for Whisper without Seq2Seq input_ids wrapping."""
+    return {
+        "r": config.lora_r,
+        "lora_alpha": config.lora_alpha,
+        "lora_dropout": config.lora_dropout,
+        "target_modules": list(config.target_modules),
+        "bias": "none",
+    }
+
+
+def sanitize_token_ids(ids: Any, pad_token_id: int) -> np.ndarray:
+    """Replace negative ignore/pad indices (-100, -1) before tokenizer batch_decode."""
+    if isinstance(ids, tuple):
+        ids = ids[0]
+    arr = np.asarray(ids)
+    return np.where(arr >= 0, arr, pad_token_id)
+
+
 def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -> Path:
     """Fine-tune one compact Whisper LoRA adapter with on-the-fly mel extraction."""
     from datasets import Audio
     import jiwer
-    import numpy as np
     from peft import LoraConfig, get_peft_model
     import torch
     from transformers import (
@@ -50,9 +70,10 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
     processor = WhisperProcessor.from_pretrained(
         config.base_model_id, language="arabic", task="transcribe"
     )
+    # Load FP32 base weights so AMP fp16=True keeps trainable LoRA parameters in FP32
     model = WhisperForConditionalGeneration.from_pretrained(
         config.base_model_id,
-        torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+        torch_dtype=torch.float32,
     )
     model.generation_config.language = "arabic"
     model.generation_config.task = "transcribe"
@@ -60,14 +81,7 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
     model.config.use_cache = False
     model.config.apply_spec_augment = config.apply_spec_augment
 
-    lora_cfg = LoraConfig(
-        r=config.lora_r,
-        lora_alpha=config.lora_alpha,
-        lora_dropout=config.lora_dropout,
-        target_modules=list(config.target_modules),
-        bias="none",
-        task_type="SEQ_2_SEQ_LM",
-    )
+    lora_cfg = LoraConfig(**build_whisper_lora_kwargs(config))
     model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
@@ -103,8 +117,9 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
         return batch
 
     def _compute_metrics(pred: Any) -> dict[str, float]:
-        pred_ids = pred.predictions
-        label_ids = np.where(pred.label_ids != -100, pred.label_ids, processor.tokenizer.pad_token_id)
+        pad_id = int(processor.tokenizer.pad_token_id)
+        pred_ids = sanitize_token_ids(pred.predictions, pad_id)
+        label_ids = sanitize_token_ids(pred.label_ids, pad_id)
         hyps = [
             normalize_arabic(s, mode=NormalizationMode.STRICT)
             for s in processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)
@@ -143,6 +158,7 @@ def train_whisper_lora(config: ASRLoraTrainConfig, train_ds: Any, val_ds: Any) -
         metric_for_best_model="wer",
         greater_is_better=False,
         fp16=torch.cuda.is_available(),
+        max_grad_norm=1.0,
         logging_steps=50,
         seed=config.seed,
         remove_unused_columns=False,

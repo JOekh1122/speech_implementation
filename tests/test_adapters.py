@@ -3,8 +3,13 @@
 import numpy as np
 import pytest
 
+from voxarabica.asr.train import (
+    ASRLoraTrainConfig,
+    build_whisper_lora_kwargs,
+    sanitize_token_ids,
+)
 from voxarabica.asr.whisper_lora import DecodingConfig, stitch_chunk_transcripts
-from voxarabica.did.models import aggregate_window_logits
+from voxarabica.did.models import aggregate_window_logits, top_score_from_logits
 from voxarabica.router import DialectCode
 
 
@@ -47,3 +52,34 @@ def test_stitch_chunk_transcripts_deduplicates_boundary_overlap():
         stitch_chunk_transcripts(chunks)
         == "مساء الخير اهلا بكم في حلقة جديدة من برنامج بوضوح اي واحد نفسه"
     )
+
+
+def test_build_whisper_lora_kwargs_omits_seq2seq_task_type():
+    cfg = ASRLoraTrainConfig(lora_r=32, lora_alpha=64)
+    kwargs = build_whisper_lora_kwargs(cfg)
+
+    assert kwargs["r"] == 32
+    assert kwargs["lora_alpha"] == 64
+    assert kwargs["bias"] == "none"
+    assert kwargs["target_modules"] == ["q_proj", "k_proj", "v_proj", "out_proj"]
+    assert "task_type" not in kwargs
+
+
+def test_sanitize_token_ids_replaces_negative_ignore_ids_and_unwraps_tuple():
+    arr = sanitize_token_ids(np.array([[10, -100, -1]]), pad_token_id=50257)
+    assert arr.tolist() == [[10, 50257, 50257]]
+
+    unwrapped = sanitize_token_ids((np.array([[10, -100]]), None), pad_token_id=50257)
+    assert unwrapped.tolist() == [[10, 50257]]
+
+
+def test_top_score_from_logits_filters_unmapped_labels_without_msa_fallback():
+    id2label = {0: "UNKNOWN_LABEL", 1: "EGY", 2: "MOR"}
+    row_logits = np.array([10.0, 3.0, 1.0])
+
+    top = top_score_from_logits(row_logits, id2label)
+
+    assert top.dialect is DialectCode.EGY
+    assert top.probability > 0.5
+    with pytest.raises(ValueError):
+        top_score_from_logits(np.array([1.0, 2.0]), {0: "UNKNOWN_A", 1: "UNKNOWN_B"})

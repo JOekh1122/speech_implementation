@@ -17,6 +17,14 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
     return exp / np.sum(exp, axis=-1, keepdims=True)
 
 
+def top_score_from_logits(
+    row_logits: np.ndarray,
+    id2label: Mapping[int | str, str],
+) -> DialectScore:
+    """Return highest-probability canonical DialectScore for a single utterance logit vector."""
+    return aggregate_window_logits([row_logits], id2label)[0]
+
+
 def aggregate_window_logits(
     logits_list: Sequence[np.ndarray],
     id2label: Mapping[int | str, str],
@@ -118,6 +126,45 @@ class _HuggingFaceAudioDIDBase:
 
         return aggregate_window_logits(list(logits), self._model.config.id2label)
 
+    def identify_waveforms_batch(
+        self,
+        waveforms_16k: Sequence[np.ndarray],
+        *,
+        batch_size: int = 32,
+        max_sec: float = 6.0,
+    ) -> list[DialectScore]:
+        """Classify a batch of 16 kHz mono waveforms using canonicalized DID scores."""
+        if not waveforms_16k:
+            return []
+        self._ensure_loaded()
+        import torch
+
+        assert self._extractor is not None and self._model is not None and self._device is not None
+        target_sr = getattr(self._extractor, "sampling_rate", 16_000)
+        max_samples = max(1, round(max_sec * target_sr))
+        id2label = self._model.config.id2label
+
+        results: list[DialectScore] = []
+        for start in range(0, len(waveforms_16k), batch_size):
+            batch_waves = [
+                np.asarray(w, dtype=np.float32)[:max_samples]
+                for w in waveforms_16k[start : start + batch_size]
+            ]
+            inputs = self._extractor(
+                batch_waves,
+                sampling_rate=target_sr,
+                padding=True,
+                return_attention_mask=True,
+                return_tensors="pt",
+            )
+            inputs = {k: v.to(self._device) for k, v in inputs.items()}
+            with torch.inference_mode():
+                logits = self._model(**inputs).logits.detach().cpu().numpy()
+
+            for row_logits in logits:
+                results.append(top_score_from_logits(row_logits, id2label))
+        return results
+
 
 class MHubertDialectIdentifier(_HuggingFaceAudioDIDBase):
     """Pipeline A: VoxArabica Freeze-and-Thaw mHuBERT-147 / HuBERT DID backend."""
@@ -169,41 +216,7 @@ def classify_batch_lisan_v2(
     """Classify a batch of 16 kHz mono waveforms using Lisan v2 on GPU/CPU."""
     if not waveforms_16k:
         return []
-    import torch
-
     identifier = did_model or LisanV2DialectIdentifier(model_id=model_id, device=device)
-    identifier._ensure_loaded()
-    assert identifier._extractor is not None and identifier._model is not None and identifier._device is not None
-
-    target_sr = getattr(identifier._extractor, "sampling_rate", 16_000)
-    max_samples = max(1, round(max_sec * target_sr))
-    id2label = identifier._model.config.id2label
-
-    results: list[DialectScore] = []
-    for start in range(0, len(waveforms_16k), batch_size):
-        batch_waves = [
-            np.asarray(w, dtype=np.float32)[:max_samples]
-            for w in waveforms_16k[start : start + batch_size]
-        ]
-        inputs = identifier._extractor(
-            batch_waves,
-            sampling_rate=target_sr,
-            padding=True,
-            return_attention_mask=True,
-            return_tensors="pt",
-        )
-        inputs = {k: v.to(identifier._device) for k, v in inputs.items()}
-        with torch.inference_mode():
-            logits = identifier._model(**inputs).logits.detach().cpu().numpy()
-
-        for row_logits in logits:
-            probs = _softmax(np.asarray(row_logits, dtype=np.float64))
-            top_idx = int(np.argmax(probs))
-            raw_lbl = id2label.get(top_idx) if top_idx in id2label else id2label.get(str(top_idx), "MSA")
-            try:
-                canon = canonicalize_dialect(str(raw_lbl))
-            except ValueError:
-                canon = DialectCode.MSA
-            results.append(DialectScore(dialect=canon, probability=float(probs[top_idx])))
-
-    return results
+    return identifier.identify_waveforms_batch(
+        waveforms_16k, batch_size=batch_size, max_sec=max_sec
+    )

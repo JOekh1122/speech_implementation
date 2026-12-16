@@ -7,6 +7,7 @@ from voxarabica.data.augment import add_gaussian_noise_snr, speed_perturb
 from voxarabica.data.splits import (
     ShardRowGroup,
     adjacent_row_group_order,
+    assemble_balanced_asr_pool,
     assign_speaker_disjoint_splits,
     build_balanced_pool,
     cap_by_duration,
@@ -16,6 +17,7 @@ from voxarabica.data.splits import (
     select_confident_dialect_rows,
     select_dialect_row_groups,
     select_dialect_shards,
+    stratified_subsample,
     strided_probe_order,
 )
 from voxarabica.router import DialectCode, DialectScore
@@ -256,3 +258,40 @@ def test_select_confident_dialect_rows_filters_low_confidence_and_caps_hours():
 
     assert [r["id"] for r in out["EGY"]] == ["1"]
     assert [r["id"] for r in out["MOR"]] == ["4"]
+
+
+def test_assemble_balanced_asr_pool_never_double_counts_dialects():
+    msa = [{"id": f"msa_{i}", "duration_sec": 900.0} for i in range(8)]  # 2h
+    ksa = [{"id": f"ksa_{i}", "duration_sec": 900.0} for i in range(8)]  # 2h
+    egy = [{"id": f"egy_{i}", "duration_sec": 900.0} for i in range(8)]  # 2h
+    mor = [{"id": f"mor_{i}", "duration_sec": 900.0} for i in range(4)]  # 1h
+
+    pooled = assemble_balanced_asr_pool(
+        {"MSA": msa, "KSA": ksa, "EGY": egy, "MOR": mor},
+        hours_per_dialect=1.0,
+        seed=42,
+    )
+
+    by_dialect = {}
+    for row in pooled:
+        by_dialect[row["dialect"]] = by_dialect.get(row["dialect"], 0.0) + row["duration_sec"]
+
+    assert set(by_dialect.keys()) == {"MSA", "KSA", "EGY", "MOR"}
+    for sec in by_dialect.values():
+        assert sec == pytest.approx(3600.0)
+
+
+def test_stratified_subsample_draws_evenly_from_unshuffled_dialects():
+    records = [
+        {"id": f"{d}_{i}", "dialect": d}
+        for d in ("ALG", "EGY", "MOR", "YEM")
+        for i in range(100)
+    ]
+
+    sampled = stratified_subsample(records, max_items=40, key="dialect", seed=42)
+
+    assert len(sampled) == 40
+    counts = {}
+    for r in sampled:
+        counts[r["dialect"]] = counts.get(r["dialect"], 0) + 1
+    assert counts == {"ALG": 10, "EGY": 10, "MOR": 10, "YEM": 10}

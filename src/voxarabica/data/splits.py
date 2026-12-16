@@ -116,6 +116,81 @@ def build_balanced_pool(
     return pooled
 
 
+def assemble_balanced_asr_pool(
+    dialect_buckets: Mapping[str, Iterable[Mapping[str, Any]]],
+    *,
+    hours_per_dialect: float,
+    duration_key: str = "duration_sec",
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build a balanced ASR pooled dataset ensuring each dialect appears once up to budget."""
+    normalized_buckets: dict[str, list[dict[str, Any]]] = {}
+    for dialect, rows in dialect_buckets.items():
+        canon = canonicalize_dialect(dialect).value
+        bucket_rows: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["dialect"] = canon
+            bucket_rows.append(item)
+        if bucket_rows:
+            normalized_buckets.setdefault(canon, []).extend(bucket_rows)
+    return build_balanced_pool(
+        normalized_buckets,
+        hours_per_dialect=hours_per_dialect,
+        duration_key=duration_key,
+        seed=seed,
+    )
+
+
+def stratified_sample_indices(
+    labels: Sequence[str],
+    max_items: int,
+    *,
+    seed: int = 42,
+) -> list[int]:
+    """Select up to max_items indices balanced across strata via round-robin sampling."""
+    n = len(labels)
+    if max_items <= 0 or max_items >= n:
+        indices = list(range(n))
+        random.Random(seed).shuffle(indices)
+        return indices
+
+    rng = random.Random(seed)
+    by_label: dict[str, list[int]] = defaultdict(list)
+    for idx, label in enumerate(labels):
+        by_label[str(label)].append(idx)
+
+    queues = []
+    for label in sorted(by_label.keys()):
+        idxs = by_label[label]
+        rng.shuffle(idxs)
+        queues.append(idxs)
+
+    chosen: list[int] = []
+    while len(chosen) < max_items and any(queues):
+        for q in queues:
+            if q and len(chosen) < max_items:
+                chosen.append(q.pop())
+    return chosen
+
+
+def stratified_subsample(
+    records: Iterable[Mapping[str, Any]],
+    max_items: int,
+    *,
+    key: str = "dialect",
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Return a stratified subsample of up to max_items records balanced across strata."""
+    items = [dict(r) for r in records]
+    indices = stratified_sample_indices(
+        [str(item.get(key, "")) for item in items],
+        max_items,
+        seed=seed,
+    )
+    return [items[i] for i in indices]
+
+
 def extract_audio_duration_sec(row: Mapping[str, Any], default_sec: float = 5.0) -> float:
     """Measure utterance duration without decoding full arrays when compressed bytes exist."""
     if "duration" in row and row["duration"] is not None:

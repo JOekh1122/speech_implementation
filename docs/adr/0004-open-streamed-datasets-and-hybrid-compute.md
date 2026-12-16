@@ -2,7 +2,12 @@
 
 Status: accepted
 
-We will source all training and evaluation data from open, Parquet-native HuggingFace corpora via `streaming=True`—capturing ~15–20h balanced from `ArabicSpeech/ADI20` for DID, 40h of specialist speech (`10h` each across `MSA`, `EGY`, `MOR`, `GLF`) plus ~14h balanced pooled speech from `MohamedRashad/MASC-Arabic`, `MohamedRashad/SADA22`, and `google/fleurs` (Parquet revision) with speaker/channel-disjoint splits, and `UBC-NLP/Casablanca` test splits as a zero-leakage multi-dialect benchmark (~12–15 GB total local footprint instead of ~308+ GB full repos). Heavy fine-tuning runs will execute on Cloud GPUs (Colab T4/L4 or Kaggle 2×T4) via thin `notebooks/` wrappers over `src/voxarabica/`, while local development, testing, evaluation, and the live Gradio demo run on the local RTX 3060 6 GB Laptop GPU with `HF_HOME` pointed to `G:\` (84.3 GB free vs. 12.27 GB on `C:\`).
+We will source all training and evaluation data from open, Parquet-native HuggingFace corpora via `streaming=True` and direct Parquet row-group reads:
+- **DID (`14.7–20h` balanced across 20 dialects):** Because HuggingFace `ArabicSpeech/ADI20` only hosts the 5 extension dialects (`BAH`, `JOR`, `MSA`, `SUD`, `TUN`), we combine it with `ArabicSpeech/ADI17` (which hosts the remaining 15 dialects) using targeted Parquet row-group reads without downloading full shards.
+- **ASR (`40h` specialists + `~14h` balanced pooled):** `10h` `MSA` from `google/fleurs` (Parquet revision), `10h` `GLF` (`KSA`) from `MohamedRashad/SADA22`, and `10h` each of `EGY` and `MOR` extracted from dialectless `MohamedRashad/MASC-Arabic` via GPU `Lisan v2` confidence-filtered (`>= 0.80`) pseudo-labeling, plus `~13.8h` (`2.3h × 6`) evenly pooled across `{MSA, KSA, EGY, MOR, JOR, IRQ}` with speaker/channel-disjoint splits.
+- **Zero-leakage Benchmark:** `UBC-NLP/Casablanca` `test` splits (`1.0h`/dialect across 8 countries, stratified-sampled) remain 100% strictly evaluation-only — neither `validation` nor `test` splits from `Casablanca` may enter training.
+
+Heavy fine-tuning runs execute on Cloud GPUs (Colab T4/L4 or Kaggle 2×T4) via thin `notebooks/` wrappers over `src/voxarabica/`, while local development, testing, evaluation, and the live Gradio demo run on the local RTX 3060 6 GB Laptop GPU with `HF_HOME` pointed to `G:\` (84.3 GB free vs. 12.27 GB on `C:\`).
 
 ## Considered Options
 

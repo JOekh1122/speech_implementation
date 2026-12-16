@@ -14,17 +14,17 @@ import math
 from pathlib import Path
 import random
 import time
-from typing import Any, Iterable
+from typing import Any
 
 import numpy as np
 from scipy.signal import resample_poly
 
 from voxarabica.data.splits import (
     ShardRowGroup,
+    assemble_balanced_asr_pool,
     assign_speaker_disjoint_splits,
     collect_balanced_dialects,
     discover_hf_dialect_row_groups,
-    discover_hf_dialect_shards,
     extract_audio_duration_sec,
     iter_hf_row_group_rows,
     merge_dialect_location_maps,
@@ -33,7 +33,6 @@ from voxarabica.data.splits import (
     stream_casablanca_benchmark,
     stream_fleurs_ar,
     stream_masc,
-    stream_parquet_shards,
     stream_sada22,
 )
 from voxarabica.did.models import LisanV2DialectIdentifier, classify_batch_lisan_v2
@@ -134,20 +133,13 @@ def _collect_masc_via_lisan_v2(
     max_scan_rows: int = 80_000,
     batch_size: int = 32,
     seed: int = 42,
-) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
-    """Stream dialectless MASC-Arabic and classify EGY/MOR/Pooled via Lisan v2 on GPU."""
+) -> dict[str, list[dict[str, Any]]]:
+    """Stream dialectless MASC-Arabic and classify EGY/MOR/JOR/IRQ via Lisan v2 on GPU."""
     spec_targets = {DialectCode.EGY, DialectCode.MOR}
-    pool_targets = {
-        DialectCode.MSA,
-        DialectCode.EGY,
-        DialectCode.MOR,
-        DialectCode.JOR,
-        DialectCode.IRQ,
-        DialectCode.KSA,
-    }
-    all_targets = spec_targets | pool_targets
+    pool_extra_targets = {DialectCode.JOR, DialectCode.IRQ}
+    all_targets = spec_targets | pool_extra_targets
 
-    goal_sec = {d.value: pooled_hours_per_dialect * 3600.0 for d in pool_targets}
+    goal_sec = {d.value: pooled_hours_per_dialect * 3600.0 for d in pool_extra_targets}
     for d in spec_targets:
         goal_sec[d.value] = specialist_hours * 3600.0
 
@@ -218,37 +210,7 @@ def _collect_masc_via_lisan_v2(
                 break
 
     _flush_batch()
-
-    # Supplement MOR with Casablanca validation split (NOT test!) if MASC yields < 4.0h
-    if acc_sec["MOR"] < min(4.0 * 3600.0, specialist_hours * 3600.0):
-        needed_h = max(0.5, specialist_hours - acc_sec["MOR"] / 3600.0)
-        print(
-            f"Supplementing MOR ({acc_sec['MOR']/3600:.2f}h from MASC) with "
-            f"UBC-NLP/Casablanca validation split (up to {needed_h:.2f}h)...",
-            flush=True,
-        )
-        cb_val = collect_balanced_dialects(
-            (dict(r, dialect="MOR") for r in stream_casablanca_benchmark("Morocco", split="validation")),
-            hours_per_dialect=needed_h,
-            target_dialects=[DialectCode.MOR],
-            require_multi_dialect=False,
-            max_scan_rows=20_000,
-            require_text=True,
-            text_keys=("transcription", "text"),
-        )
-        buckets["MOR"].extend(_normalize_rows_strict(cb_val.get("MOR", [])))
-
-    pooled_rows: list[dict[str, Any]] = []
-    pool_cap_sec = pooled_hours_per_dialect * 3600.0
-    for d in sorted(t.value for t in pool_targets):
-        d_acc = 0.0
-        for row in buckets.get(d, []):
-            if d_acc >= pool_cap_sec:
-                break
-            pooled_rows.append(row)
-            d_acc += float(row["duration_sec"])
-    random.Random(seed).shuffle(pooled_rows)
-    return dict(buckets), pooled_rows
+    return dict(buckets)
 
 
 def _build_fleurs_msa(hours: float, max_scan_rows: int) -> list[dict[str, Any]]:
@@ -362,7 +324,7 @@ def main() -> None:
                 _print_split_summary(f"asr_{name}", splits)
 
         masc_spec_h = args.hours_per_dialect if args.task in {"asr_all", "asr_specialists"} else 2.5
-        masc_buckets, pooled_rows = _collect_masc_via_lisan_v2(
+        masc_buckets = _collect_masc_via_lisan_v2(
             specialist_hours=masc_spec_h,
             pooled_hours_per_dialect=args.pooled_hours_per_dialect,
             min_confidence=args.min_did_confidence,
@@ -377,19 +339,22 @@ def main() -> None:
                 _print_split_summary(f"asr_{name}", splits)
 
         if args.task in {"asr_all", "asr_pooled"}:
-            # Ensure MSA and GLF are also well represented in the balanced pooled set
+            # Build strictly balanced pool: MSA (FLEURS), KSA/GLF (SADA22), EGY/MOR/JOR/IRQ (MASC)
             if args.task == "asr_pooled":
                 msa_rows = _build_fleurs_msa(args.pooled_hours_per_dialect, args.max_scan_rows)
                 glf_rows = _build_sada_glf(args.pooled_hours_per_dialect, args.max_scan_rows, args.seed)
-            pool_cap_sec = args.pooled_hours_per_dialect * 3600.0
-            for extra_rows in (msa_rows, glf_rows):
-                acc = 0.0
-                for r in extra_rows:
-                    if acc >= pool_cap_sec:
-                        break
-                    pooled_rows.append(r)
-                    acc += float(r["duration_sec"])
-            random.Random(args.seed).shuffle(pooled_rows)
+            pooled_rows = assemble_balanced_asr_pool(
+                {
+                    "MSA": msa_rows,
+                    "KSA": glf_rows,
+                    "EGY": masc_buckets.get("EGY", []),
+                    "MOR": masc_buckets.get("MOR", []),
+                    "JOR": masc_buckets.get("JOR", []),
+                    "IRQ": masc_buckets.get("IRQ", []),
+                },
+                hours_per_dialect=args.pooled_hours_per_dialect,
+                seed=args.seed,
+            )
             splits = assign_speaker_disjoint_splits(pooled_rows, seed=args.seed)
             _save_dataset_dict(splits, args.output_dir / "asr_pooled")
             _print_split_summary("asr_pooled", splits)
@@ -420,10 +385,17 @@ def main() -> None:
             for rows in cfg_buckets.values():
                 all_rows.extend(_normalize_rows_strict(rows))
 
+        counts = dict(sorted(Counter(r["dialect"] for r in all_rows).items()))
+        if len(counts) < 6:
+            raise RuntimeError(
+                f"Expected >=6 Casablanca dialects, only collected {counts}. "
+                "Check dialect canonicalization or network access."
+            )
+        random.Random(args.seed).shuffle(all_rows)
         Dataset.from_list(all_rows).cast_column("audio", Audio(sampling_rate=16_000)).save_to_disk(
             str(args.output_dir / "casablanca_test")
         )
-        print(f"\n=== Saved casablanca_test: {len(all_rows)} rows ===", flush=True)
+        print(f"\n=== Saved casablanca_test: {len(all_rows)} rows -> {counts} ===", flush=True)
 
     manifest = {
         "task": args.task,
