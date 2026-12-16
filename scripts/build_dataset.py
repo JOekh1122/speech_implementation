@@ -18,6 +18,7 @@ from voxarabica.data.splits import (
     assign_speaker_disjoint_splits,
     collect_balanced_dialects,
     discover_hf_dialect_shards,
+    merge_dialect_shard_maps,
     stream_adi20,
     stream_casablanca_benchmark,
     stream_fleurs_ar,
@@ -57,32 +58,12 @@ def _normalize_rows_strict(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _collect_per_dialect_from_shards(
-    repo_id: str,
+def _collect_from_shard_map(
+    shard_map: dict[str, list[str]],
     *,
-    target_dialects: Iterable[DialectCode],
     hours_per_dialect: float,
-    shards_per_dialect: int = 1,
-    max_probes: int = 45,
     require_text: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    targets = list(target_dialects)
-    print(f"Probing {repo_id} Parquet metadata for {len(targets)} dialects...", flush=True)
-    shard_map = discover_hf_dialect_shards(
-        repo_id,
-        split_keyword="train",
-        target_dialects=targets,
-        shards_per_dialect=shards_per_dialect,
-        max_probes=max_probes,
-    )
-    print(
-        f"Discovered {len(shard_map)} dialects across probed {repo_id} shards: "
-        f"{sorted(shard_map.keys())}",
-        flush=True,
-    )
-    if len(shard_map) < 2:
-        return {}
-
     buckets: dict[str, list[dict[str, Any]]] = {}
     ordered_dialects = [d for d in sorted(shard_map.keys()) if shard_map[d]]
     for idx, dialect_code in enumerate(ordered_dialects, start=1):
@@ -108,6 +89,36 @@ def _collect_per_dialect_from_shards(
     return buckets
 
 
+def _collect_per_dialect_from_shards(
+    repo_id: str,
+    *,
+    target_dialects: Iterable[DialectCode],
+    hours_per_dialect: float,
+    shards_per_dialect: int = 1,
+    max_probes: int = 45,
+    require_text: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    targets = list(target_dialects)
+    print(f"Probing {repo_id} Parquet metadata for {len(targets)} dialects...", flush=True)
+    shard_map = discover_hf_dialect_shards(
+        repo_id,
+        split_keyword="train",
+        target_dialects=targets,
+        shards_per_dialect=shards_per_dialect,
+        max_probes=max_probes,
+    )
+    print(
+        f"Discovered {len(shard_map)} dialects across probed {repo_id} shards: "
+        f"{sorted(shard_map.keys())}",
+        flush=True,
+    )
+    if len(shard_map) < 2:
+        return {}
+    return _collect_from_shard_map(
+        shard_map, hours_per_dialect=hours_per_dialect, require_text=require_text
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build compact streamed VoxArabica++ subsets.")
     parser.add_argument(
@@ -124,20 +135,42 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.task == "did":
-        buckets = _collect_per_dialect_from_shards(
+        all_targets = list(DialectCode)
+        print("Probing ArabicSpeech/ADI17 (all 40 train shards) + ArabicSpeech/ADI20...", flush=True)
+        adi17_map = discover_hf_dialect_shards(
+            "ArabicSpeech/ADI17",
+            split_keyword="train",
+            target_dialects=all_targets,
+            shards_per_dialect=1,
+            max_probes=40,
+        )
+        missing_targets = [d for d in all_targets if d.value not in adi17_map]
+        adi20_map = discover_hf_dialect_shards(
             "ArabicSpeech/ADI20",
-            target_dialects=list(DialectCode),
-            hours_per_dialect=args.hours_per_dialect,
+            split_keyword="train",
+            target_dialects=missing_targets or all_targets,
             shards_per_dialect=1,
             max_probes=45,
-            require_text=False,
+        )
+        combined_map = merge_dialect_shard_maps(adi17_map, adi20_map, shards_per_dialect=1)
+        print(
+            f"Combined ADI17+ADI20 coverage ({len(combined_map)} dialects): "
+            f"{sorted(combined_map.keys())}",
+            flush=True,
+        )
+        buckets = (
+            _collect_from_shard_map(
+                combined_map, hours_per_dialect=args.hours_per_dialect, require_text=False
+            )
+            if len(combined_map) >= 2
+            else {}
         )
         if len(buckets) < 2:
             print("Metadata probe found <2 dialects; falling back to shuffled streaming...", flush=True)
             buckets = collect_balanced_dialects(
                 stream_adi20(shuffle=True, seed=args.seed),
                 hours_per_dialect=args.hours_per_dialect,
-                target_dialects=list(DialectCode),
+                target_dialects=all_targets,
                 require_multi_dialect=True,
                 max_scan_rows=args.max_scan_rows,
                 require_text=False,

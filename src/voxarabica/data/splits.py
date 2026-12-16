@@ -181,6 +181,22 @@ def select_dialect_shards(
     return {dialect: paths for dialect, paths in selected.items() if paths}
 
 
+def merge_dialect_shard_maps(
+    *maps: Mapping[str, Sequence[str]],
+    shards_per_dialect: int = 1,
+) -> dict[str, list[str]]:
+    """Merge per-dialect shard maps from multiple corpora (e.g. ADI17 + ADI20)."""
+    merged: dict[str, list[str]] = defaultdict(list)
+    for mapping in maps:
+        for dialect, paths in mapping.items():
+            for path in paths:
+                if len(merged[dialect]) >= shards_per_dialect:
+                    break
+                if path not in merged[dialect]:
+                    merged[dialect].append(path)
+    return {dialect: paths for dialect, paths in merged.items() if paths}
+
+
 def discover_hf_dialect_shards(
     repo_id: str,
     *,
@@ -207,6 +223,7 @@ def discover_hf_dialect_shards(
         )
 
     warned_error = False
+    check_multi_rg = len(all_parquets) <= 50
 
     def _probe(path: str) -> set[str]:
         nonlocal warned_error
@@ -219,8 +236,16 @@ def discover_hf_dialect_shards(
                     col = "dialect" if "dialect" in cols else ("label" if "label" in cols else None)
                     if col is None:
                         return set()
-                    table = pf.read_row_group(0, columns=[col])
-                    return {str(val) for val in table.column(col).to_pylist() if val is not None}
+                    rg_indices = [0]
+                    if check_multi_rg and pf.num_row_groups > 1:
+                        rg_indices.extend({pf.num_row_groups // 2, pf.num_row_groups - 1})
+                    found: set[str] = set()
+                    for rg in sorted(set(rg_indices)):
+                        table = pf.read_row_group(rg, columns=[col])
+                        for val in table.column(col).to_pylist():
+                            if val is not None:
+                                found.add(str(val))
+                    return found
             except Exception as exc:
                 if attempt == 2 and not warned_error:
                     print(f"Warning: Parquet probe failed for {path}: {exc}", flush=True)

@@ -9,6 +9,7 @@ from voxarabica.data.splits import (
     build_balanced_pool,
     cap_by_duration,
     collect_balanced_dialects,
+    merge_dialect_shard_maps,
     select_dialect_shards,
     strided_probe_order,
 )
@@ -163,3 +164,21 @@ def test_select_dialect_shards_excludes_undiscovered_target_dialects():
 
     assert selected == {"EGY": ["s1.parquet"], "MOR": ["s2.parquet"]}
     assert "OMA" not in selected
+
+
+def test_merge_dialect_shard_maps_combines_adi17_and_adi20_without_overfilling():
+    adi17 = {"EGY": ["hf://adi17/egy.parquet"], "MOR": ["hf://adi17/mor.parquet"]}
+    adi20 = {
+        "MSA": ["hf://adi20/msa.parquet"],
+        "BAH": ["hf://adi20/bah.parquet"],
+        "EGY": ["hf://adi20/egy_dup.parquet"],
+    }
+
+    merged = merge_dialect_shard_maps(adi17, adi20, shards_per_dialect=1)
+
+    assert merged == {
+        "EGY": ["hf://adi17/egy.parquet"],
+        "MOR": ["hf://adi17/mor.parquet"],
+        "MSA": ["hf://adi20/msa.parquet"],
+        "BAH": ["hf://adi20/bah.parquet"],
+    }
