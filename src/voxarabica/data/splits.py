@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import io
 import random
 from typing import Any, Iterable, Mapping
+
+from voxarabica.router import DialectCode, canonicalize_dialect
 
 
 def assign_speaker_disjoint_splits(
@@ -101,39 +104,163 @@ def build_balanced_pool(
     return pooled
 
 
-def stream_adi20(max_hours: float = 20.0, *, split: str = "train") -> Any:
-    """Lazily stream ArabicSpeech/ADI20 from HuggingFace (never downloads full 63 GB repo)."""
+def extract_audio_duration_sec(row: Mapping[str, Any], default_sec: float = 5.0) -> float:
+    """Measure utterance duration without decoding full arrays when compressed bytes exist."""
+    if "duration" in row and row["duration"] is not None:
+        return float(row["duration"])
+    if "duration_sec" in row and row["duration_sec"] is not None:
+        return float(row["duration_sec"])
+    audio = row.get("audio")
+    if isinstance(audio, Mapping):
+        raw_bytes = audio.get("bytes")
+        if raw_bytes:
+            try:
+                import soundfile as sf
+
+                info = sf.info(io.BytesIO(raw_bytes))
+                if info.frames > 0 and info.samplerate > 0:
+                    return float(info.frames) / float(info.samplerate)
+            except Exception:
+                pass
+        arr = audio.get("array")
+        sr = audio.get("sampling_rate")
+        if arr is not None and sr:
+            return float(len(arr)) / float(sr)
+    return default_sec
+
+
+def collect_balanced_dialects(
+    rows_iter: Iterable[Mapping[str, Any]],
+    *,
+    hours_per_dialect: float,
+    target_dialects: Iterable[DialectCode] | None = None,
+    require_multi_dialect: bool = True,
+    max_scan_rows: int = 200_000,
+    require_text: bool = False,
+    text_keys: tuple[str, ...] = ("text", "transcription"),
+    progress_every: int = 0,
+) -> dict[str, list[dict[str, Any]]]:
+    """Stream rows and accumulate up to hours_per_dialect for each canonical dialect."""
+    if hours_per_dialect <= 0:
+        raise ValueError("hours_per_dialect must be positive")
+
+    target_set = {d.value for d in target_dialects} if target_dialects is not None else None
+    target_sec = hours_per_dialect * 3600.0
+    buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    acc_sec: dict[str, float] = defaultdict(float)
+    kept_total = 0
+
+    for idx, row in enumerate(rows_iter):
+        if idx >= max_scan_rows:
+            break
+        raw_d = str(row.get("dialect") or row.get("label") or "")
+        try:
+            canon = canonicalize_dialect(raw_d).value
+        except ValueError:
+            continue
+
+        if target_set is not None and canon not in target_set:
+            continue
+        if acc_sec[canon] >= target_sec:
+            if target_set is not None and all(acc_sec[d] >= target_sec for d in target_set):
+                break
+            continue
+
+        text = ""
+        for k in text_keys:
+            if row.get(k):
+                text = str(row[k])
+                break
+        if require_text and not text.strip():
+            continue
+
+        dur = extract_audio_duration_sec(row)
+        item: dict[str, Any] = {
+            "id": str(row.get("id", idx)),
+            "dialect": canon,
+            "speaker_id": str(row.get("speaker_id") or row.get("channel") or f"spk_{idx}"),
+            "duration_sec": dur,
+            "audio": row["audio"],
+        }
+        if text:
+            item["text"] = text
+        buckets[canon].append(item)
+        acc_sec[canon] += dur
+        kept_total += 1
+
+        if progress_every > 0 and kept_total % progress_every == 0:
+            filled = sum(1 for v in acc_sec.values() if v >= target_sec)
+            print(
+                f"Collected {kept_total} kept rows across {len(buckets)} dialects "
+                f"({filled} at target cap)...",
+                flush=True,
+            )
+
+        if target_set is not None and all(acc_sec[d] >= target_sec for d in target_set):
+            break
+
+    if require_multi_dialect and len(buckets) < 2:
+        raise RuntimeError(
+            f"Expected multi-dialect stream, but only collected {list(buckets.keys())}. "
+            "Check shard shuffling or max_scan_rows."
+        )
+    return dict(buckets)
+
+
+def _apply_stream_prep(ds: Any, *, shuffle: bool, seed: int, buffer_size: int) -> Any:
+    from datasets import Audio
+
+    if "audio" in getattr(ds, "column_names", []):
+        ds = ds.cast_column("audio", Audio(decode=False))
+    if shuffle:
+        ds = ds.shuffle(seed=seed, buffer_size=buffer_size)
+    return ds
+
+
+def stream_adi20(
+    *, split: str = "train", shuffle: bool = True, seed: int = 42, buffer_size: int = 64
+) -> Any:
+    """Lazily stream ArabicSpeech/ADI20 with shuffled shards across all 20 dialects."""
     from datasets import load_dataset
 
-    return load_dataset("ArabicSpeech/ADI20", split=split, streaming=True)
+    ds = load_dataset("ArabicSpeech/ADI20", split=split, streaming=True)
+    return _apply_stream_prep(ds, shuffle=shuffle, seed=seed, buffer_size=buffer_size)
 
 
-def stream_masc(*, split: str = "train") -> Any:
+def stream_masc(
+    *, split: str = "train", shuffle: bool = True, seed: int = 42, buffer_size: int = 64
+) -> Any:
     """Lazily stream MohamedRashad/MASC-Arabic in Parquet streaming mode."""
     from datasets import load_dataset
 
-    return load_dataset("MohamedRashad/MASC-Arabic", split=split, streaming=True)
+    ds = load_dataset("MohamedRashad/MASC-Arabic", split=split, streaming=True)
+    return _apply_stream_prep(ds, shuffle=shuffle, seed=seed, buffer_size=buffer_size)
 
 
-def stream_sada22(*, split: str = "train") -> Any:
+def stream_sada22(
+    *, split: str = "train", shuffle: bool = True, seed: int = 42, buffer_size: int = 64
+) -> Any:
     """Lazily stream MohamedRashad/SADA22 (Gulf/Saudi) in Parquet streaming mode."""
     from datasets import load_dataset
 
-    return load_dataset("MohamedRashad/SADA22", split=split, streaming=True)
+    ds = load_dataset("MohamedRashad/SADA22", split=split, streaming=True)
+    return _apply_stream_prep(ds, shuffle=shuffle, seed=seed, buffer_size=buffer_size)
 
 
 def stream_fleurs_ar(*, split: str = "train") -> Any:
     """Lazily stream google/fleurs ar_eg via Parquet conversion branch (datasets>=4.0 safe)."""
-    from datasets import load_dataset
+    from datasets import Audio, load_dataset
 
     url = f"hf://datasets/google/fleurs@refs/convert/parquet/ar_eg/{split}/*.parquet"
-    return load_dataset("parquet", data_files={split: url}, split=split, streaming=True)
+    ds = load_dataset("parquet", data_files={split: url}, split=split, streaming=True)
+    return ds.cast_column("audio", Audio(decode=False))
 
 
 def stream_casablanca_benchmark(dialect: str, *, split: str = "test") -> Any:
     """Lazily stream UBC-NLP/Casablanca validation/test splits for zero-leakage eval."""
-    from datasets import load_dataset
+    from datasets import Audio, load_dataset
 
     if split not in {"validation", "test"}:
         raise ValueError("UBC-NLP/Casablanca only publishes 'validation' and 'test' splits")
-    return load_dataset("UBC-NLP/Casablanca", dialect, split=split, streaming=True)
+    ds = load_dataset("UBC-NLP/Casablanca", dialect, split=split, streaming=True)
+    return ds.cast_column("audio", Audio(decode=False))

@@ -7,15 +7,15 @@ are never downloaded to the local machine.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter
 import json
 from pathlib import Path
+import random
 from typing import Any
 
 from voxarabica.data.splits import (
     assign_speaker_disjoint_splits,
-    build_balanced_pool,
-    cap_by_duration,
+    collect_balanced_dialects,
     stream_adi20,
     stream_casablanca_benchmark,
     stream_fleurs_ar,
@@ -23,187 +23,167 @@ from voxarabica.data.splits import (
     stream_sada22,
 )
 from voxarabica.preprocessing.normalize import NormalizationMode, normalize_arabic
-from voxarabica.router import canonicalize_dialect
+from voxarabica.router import DialectCode
 
 
-def _extract_duration_sec(row: dict[str, Any]) -> float:
-    if "duration" in row and row["duration"] is not None:
-        return float(row["duration"])
-    audio = row.get("audio")
-    if isinstance(audio, dict) and "array" in audio and "sampling_rate" in audio:
-        return float(len(audio["array"])) / float(audio["sampling_rate"])
-    return 5.0
+def _save_dataset_dict(splits: dict[str, list[dict[str, Any]]], out_path: Path) -> None:
+    from datasets import Audio, Dataset, DatasetDict
+
+    ds_dict = DatasetDict({
+        split_name: Dataset.from_list(rows).cast_column("audio", Audio(sampling_rate=16_000))
+        for split_name, rows in splits.items()
+        if rows
+    })
+    ds_dict.save_to_disk(str(out_path))
 
 
-def _collect_stream(
-    stream: Any,
-    *,
-    max_hours: float,
-    dialect_label: str | None = None,
-    text_key: str = "text",
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    acc_sec = 0.0
-    target_sec = max_hours * 3600.0
-    for idx, row in enumerate(stream):
-        dur = _extract_duration_sec(row)
-        raw_dialect = row.get("dialect") or dialect_label or "MSA"
-        try:
-            canon = canonicalize_dialect(str(raw_dialect)).value
-        except ValueError:
-            continue
-        text = str(row.get(text_key) or row.get("transcription") or "")
-        if text_key and not text:
-            continue
-        rows.append({
-            "id": str(row.get("id", idx)),
-            "dialect": canon,
-            "speaker_id": str(row.get("speaker_id") or row.get("channel") or f"spk_{idx}"),
-            "duration_sec": dur,
-            "text": normalize_arabic(text, mode=NormalizationMode.STRICT) if text else "",
-            "audio": row["audio"],
-        })
-        acc_sec += dur
-        if acc_sec >= target_sec:
-            break
-    return rows
+def _print_split_summary(label: str, splits: dict[str, list[dict[str, Any]]]) -> None:
+    print(f"\n=== Saved {label} ===")
+    for split_name, rows in splits.items():
+        hours = sum(float(r.get("duration_sec", 0.0)) for r in rows) / 3600.0
+        counts = dict(sorted(Counter(r["dialect"] for r in rows).items()))
+        print(f"  {split_name}: {len(rows)} rows ({hours:.2f}h) -> {counts}")
+
+
+def _normalize_rows_strict(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for r in rows:
+        norm = normalize_arabic(str(r.get("text", "")), mode=NormalizationMode.STRICT)
+        if norm:
+            cleaned.append({**r, "text": norm})
+    return cleaned
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build compact streamed VoxArabica++ subsets.")
-    parser.add_argument("--task", choices=["did", "asr_specialists", "asr_pooled", "casablanca_eval"], required=True)
+    parser.add_argument(
+        "--task",
+        choices=["did", "asr_specialists", "asr_pooled", "casablanca_eval"],
+        required=True,
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--hours-per-dialect", type=float, default=10.0)
+    parser.add_argument("--hours-per-dialect", type=float, default=0.75)
+    parser.add_argument("--max-scan-rows", type=int, default=200_000)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-
-    from datasets import Dataset, DatasetDict
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.task == "did":
-        by_dialect: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        target_total_sec = args.hours_per_dialect * 3600.0 * 10
-        acc = 0.0
-        for idx, row in enumerate(stream_adi20()):
-            raw_d = str(row.get("dialect") or row.get("label") or "")
-            try:
-                canon = canonicalize_dialect(raw_d).value
-            except ValueError:
-                continue
-            dur = _extract_duration_sec(row)
-            by_dialect[canon].append({
-                "id": str(row.get("id", idx)),
-                "dialect": canon,
-                "speaker_id": str(row.get("speaker_id") or row.get("channel") or f"adi_{idx}"),
-                "duration_sec": dur,
-                "audio": row["audio"],
-            })
-            acc += dur
-            if acc >= target_total_sec:
-                break
-        balanced = build_balanced_pool(
-            by_dialect, hours_per_dialect=args.hours_per_dialect, seed=args.seed
+        buckets = collect_balanced_dialects(
+            stream_adi20(shuffle=True, seed=args.seed),
+            hours_per_dialect=args.hours_per_dialect,
+            target_dialects=list(DialectCode),
+            require_multi_dialect=True,
+            max_scan_rows=args.max_scan_rows,
+            require_text=False,
+            progress_every=500,
         )
-        splits = assign_speaker_disjoint_splits(balanced, seed=args.seed)
-        DatasetDict({k: Dataset.from_list(v) for k, v in splits.items()}).save_to_disk(
-            str(args.output_dir / "did_adi20")
-        )
+        all_rows = [row for rows in buckets.values() for row in rows]
+        random.Random(args.seed).shuffle(all_rows)
+        splits = assign_speaker_disjoint_splits(all_rows, seed=args.seed)
+        _save_dataset_dict(splits, args.output_dir / "did_adi20")
+        _print_split_summary("did_adi20", splits)
 
     elif args.task == "asr_specialists":
-        fleurs_rows = _collect_stream(
-            stream_fleurs_ar(split="train"),
-            max_hours=args.hours_per_dialect,
-            dialect_label="MSA",
-            text_key="transcription",
+        fleurs_buckets = collect_balanced_dialects(
+            (dict(r, dialect="MSA") for r in stream_fleurs_ar(split="train")),
+            hours_per_dialect=args.hours_per_dialect,
+            target_dialects=[DialectCode.MSA],
+            require_multi_dialect=False,
+            max_scan_rows=args.max_scan_rows,
+            require_text=True,
+            text_keys=("transcription", "text"),
         )
-        sada_rows = _collect_stream(
-            stream_sada22(split="train"),
-            max_hours=args.hours_per_dialect,
-            dialect_label="KSA",
-            text_key="text",
+        sada_buckets = collect_balanced_dialects(
+            (dict(r, dialect="KSA") for r in stream_sada22(shuffle=True, seed=args.seed)),
+            hours_per_dialect=args.hours_per_dialect,
+            target_dialects=[DialectCode.KSA],
+            require_multi_dialect=False,
+            max_scan_rows=args.max_scan_rows,
+            require_text=True,
         )
-        masc_by_dialect: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for idx, row in enumerate(stream_masc(split="train")):
-            raw_d = str(row.get("dialect") or "")
-            try:
-                canon = canonicalize_dialect(raw_d).value
-            except ValueError:
-                continue
-            if canon not in {"EGY", "MOR"}:
-                continue
-            if sum(r["duration_sec"] for r in masc_by_dialect[canon]) >= args.hours_per_dialect * 3600.0:
-                if all(
-                    sum(r["duration_sec"] for r in masc_by_dialect[d]) >= args.hours_per_dialect * 3600.0
-                    for d in ("EGY", "MOR")
-                ):
-                    break
-                continue
-            dur = _extract_duration_sec(row)
-            masc_by_dialect[canon].append({
-                "id": str(row.get("id", idx)),
-                "dialect": canon,
-                "speaker_id": str(row.get("speaker_id") or row.get("channel") or f"masc_{idx}"),
-                "duration_sec": dur,
-                "text": normalize_arabic(str(row.get("text", "")), mode=NormalizationMode.STRICT),
-                "audio": row["audio"],
-            })
+        masc_buckets = collect_balanced_dialects(
+            stream_masc(shuffle=True, seed=args.seed),
+            hours_per_dialect=args.hours_per_dialect,
+            target_dialects=[DialectCode.EGY, DialectCode.MOR],
+            require_multi_dialect=True,
+            max_scan_rows=args.max_scan_rows,
+            require_text=True,
+            progress_every=500,
+        )
 
-        buckets = {
-            "msa": cap_by_duration(fleurs_rows, max_hours=args.hours_per_dialect, seed=args.seed),
-            "glf": cap_by_duration(sada_rows, max_hours=args.hours_per_dialect, seed=args.seed),
-            "egy": cap_by_duration(masc_by_dialect["EGY"], max_hours=args.hours_per_dialect, seed=args.seed),
-            "mor": cap_by_duration(masc_by_dialect["MOR"], max_hours=args.hours_per_dialect, seed=args.seed),
+        specialist_rows = {
+            "msa": _normalize_rows_strict(fleurs_buckets.get("MSA", [])),
+            "glf": _normalize_rows_strict(sada_buckets.get("KSA", [])),
+            "egy": _normalize_rows_strict(masc_buckets.get("EGY", [])),
+            "mor": _normalize_rows_strict(masc_buckets.get("MOR", [])),
         }
-        for name, rows in buckets.items():
+        for name, rows in specialist_rows.items():
             splits = assign_speaker_disjoint_splits(rows, seed=args.seed)
-            DatasetDict({k: Dataset.from_list(v) for k, v in splits.items()}).save_to_disk(
-                str(args.output_dir / f"asr_{name}")
-            )
+            _save_dataset_dict(splits, args.output_dir / f"asr_{name}")
+            _print_split_summary(f"asr_{name}", splits)
 
     elif args.task == "asr_pooled":
-        # Pooled subset (~14h total balanced across 6 varieties at ~2.3h each by default).
-        per_d = args.hours_per_dialect
-        pool_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for idx, row in enumerate(stream_masc(split="train")):
-            raw_d = str(row.get("dialect") or "")
-            try:
-                canon = canonicalize_dialect(raw_d).value
-            except ValueError:
-                continue
-            dur = _extract_duration_sec(row)
-            pool_map[canon].append({
-                "id": str(row.get("id", idx)),
-                "dialect": canon,
-                "speaker_id": str(row.get("speaker_id") or row.get("channel") or f"pool_{idx}"),
-                "duration_sec": dur,
-                "text": normalize_arabic(str(row.get("text", "")), mode=NormalizationMode.STRICT),
-                "audio": row["audio"],
-            })
-            if len(pool_map) >= 5 and all(
-                sum(r["duration_sec"] for r in v) >= per_d * 3600.0 for v in pool_map.values()
-            ):
-                break
-        pooled = build_balanced_pool(pool_map, hours_per_dialect=per_d, seed=args.seed)
-        splits = assign_speaker_disjoint_splits(pooled, seed=args.seed)
-        DatasetDict({k: Dataset.from_list(v) for k, v in splits.items()}).save_to_disk(
-            str(args.output_dir / "asr_pooled")
+        pool_targets = [
+            DialectCode.MSA,
+            DialectCode.EGY,
+            DialectCode.MOR,
+            DialectCode.JOR,
+            DialectCode.IRQ,
+            DialectCode.KSA,
+        ]
+        buckets = collect_balanced_dialects(
+            stream_masc(shuffle=True, seed=args.seed),
+            hours_per_dialect=args.hours_per_dialect,
+            target_dialects=pool_targets,
+            require_multi_dialect=True,
+            max_scan_rows=args.max_scan_rows,
+            require_text=True,
+            progress_every=500,
         )
+        pooled_rows = _normalize_rows_strict([r for rows in buckets.values() for r in rows])
+        random.Random(args.seed).shuffle(pooled_rows)
+        splits = assign_speaker_disjoint_splits(pooled_rows, seed=args.seed)
+        _save_dataset_dict(splits, args.output_dir / "asr_pooled")
+        _print_split_summary("asr_pooled", splits)
 
     elif args.task == "casablanca_eval":
-        dialects = ["Algeria", "Egypt", "UAE", "Jordan", "Mauritania", "Morocco", "Palestine", "Yemen"]
+        from datasets import Audio, Dataset
+
+        dialects = [
+            "Algeria",
+            "Egypt",
+            "UAE",
+            "Jordan",
+            "Mauritania",
+            "Morocco",
+            "Palestine",
+            "Yemen",
+        ]
         all_rows: list[dict[str, Any]] = []
         for cfg in dialects:
-            rows = _collect_stream(
-                stream_casablanca_benchmark(cfg, split="test"),
-                max_hours=args.hours_per_dialect,
-                dialect_label=cfg,
-                text_key="transcription",
+            cfg_buckets = collect_balanced_dialects(
+                (dict(r, dialect=cfg) for r in stream_casablanca_benchmark(cfg, split="test")),
+                hours_per_dialect=args.hours_per_dialect,
+                require_multi_dialect=False,
+                max_scan_rows=args.max_scan_rows,
+                require_text=True,
+                text_keys=("transcription", "text"),
             )
-            all_rows.extend(rows)
-        Dataset.from_list(all_rows).save_to_disk(str(args.output_dir / "casablanca_test"))
+            for rows in cfg_buckets.values():
+                all_rows.extend(_normalize_rows_strict(rows))
 
-    manifest = {"task": args.task, "hours_per_dialect": args.hours_per_dialect, "seed": args.seed}
+        Dataset.from_list(all_rows).cast_column("audio", Audio(sampling_rate=16_000)).save_to_disk(
+            str(args.output_dir / "casablanca_test")
+        )
+        print(f"\n=== Saved casablanca_test: {len(all_rows)} rows ===")
+
+    manifest = {
+        "task": args.task,
+        "hours_per_dialect": args.hours_per_dialect,
+        "seed": args.seed,
+    }
     (args.output_dir / f"manifest_{args.task}.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )

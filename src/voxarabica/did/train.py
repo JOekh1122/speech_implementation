@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 from typing import Any
@@ -68,6 +68,7 @@ def build_freeze_thaw_callback(
 
 def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
     """Fine-tune mHuBERT-147/HuBERT on canonical Dialect Codes with Freeze-and-Thaw."""
+    from datasets import Audio
     import numpy as np
     import torch
     from transformers import (
@@ -78,7 +79,7 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
         TrainingArguments,
     )
 
-    labels = sorted({str(row["dialect"]) for row in train_ds})
+    labels = sorted({str(d) for d in train_ds["dialect"]})
     label2id = {lbl: idx for idx, lbl in enumerate(labels)}
     id2label = {idx: lbl for lbl, idx in label2id.items()}
 
@@ -93,20 +94,27 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
     target_sr = getattr(extractor, "sampling_rate", 16_000)
     max_samples = round(config.window_sec * target_sr)
 
-    def _preprocess(batch: dict[str, Any]) -> dict[str, Any]:
-        arrays = [np.asarray(a["array"], dtype=np.float32)[:max_samples] for a in batch["audio"]]
-        feats = extractor(
+    train_cast = train_ds.cast_column("audio", Audio(sampling_rate=target_sr))
+    val_cast = val_ds.cast_column("audio", Audio(sampling_rate=target_sr))
+
+    def _collate(features: list[dict[str, Any]]) -> dict[str, Any]:
+        arrays = [
+            np.asarray(f["audio"]["array"], dtype=np.float32)[:max_samples]
+            for f in features
+        ]
+        batch = extractor(
             arrays,
             sampling_rate=target_sr,
             max_length=max_samples,
             truncation=True,
-            padding="max_length",
+            padding=True,
+            return_attention_mask=True,
+            return_tensors="pt",
         )
-        feats["labels"] = [label2id[str(d)] for d in batch["dialect"]]
-        return feats
-
-    train_proc = train_ds.map(_preprocess, batched=True, remove_columns=train_ds.column_names)
-    val_proc = val_ds.map(_preprocess, batched=True, remove_columns=val_ds.column_names)
+        batch["labels"] = torch.tensor(
+            [label2id[str(f["dialect"])] for f in features], dtype=torch.long
+        )
+        return batch
 
     batch_size = compute_dynamic_batch_size(
         config.window_sec, target_batch_sec=config.target_batch_sec, multiple_of=4
@@ -146,6 +154,7 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
         greater_is_better=True,
         fp16=torch.cuda.is_available(),
         logging_steps=50,
+        remove_unused_columns=False,
         seed=config.seed,
         report_to="none",
     )
@@ -156,8 +165,9 @@ def train_did_model(config: DIDTrainConfig, train_ds: Any, val_ds: Any) -> Path:
     trainer = Trainer(
         model=model,
         args=training_args,
-        train_dataset=train_proc,
-        eval_dataset=val_proc,
+        train_dataset=train_cast,
+        eval_dataset=val_cast,
+        data_collator=_collate,
         processing_class=extractor,
         compute_metrics=_compute_metrics,
         callbacks=[callback, EarlyStoppingCallback(early_stopping_patience=5)],

@@ -8,7 +8,9 @@ from voxarabica.data.splits import (
     assign_speaker_disjoint_splits,
     build_balanced_pool,
     cap_by_duration,
+    collect_balanced_dialects,
 )
+from voxarabica.router import DialectCode
 
 
 def test_speaker_disjoint_splits_never_leak_speakers_across_partitions():
@@ -66,3 +68,40 @@ def test_add_gaussian_noise_achieves_target_snr():
     measured_snr = 10.0 * np.log10(np.mean(clean**2) / np.mean(noise_only**2))
 
     assert measured_snr == pytest.approx(20.0, abs=0.2)
+
+
+def test_collect_balanced_dialects_caps_each_variety_and_skips_full_dialects():
+    # Ordered stream: 4 EGY clips (0.5h each) followed by 4 MOR clips (0.5h each)
+    stream = [
+        {"dialect": "EGY", "duration_sec": 1800.0, "audio": {"bytes": b"x"}},
+        {"dialect": "EGY", "duration_sec": 1800.0, "audio": {"bytes": b"x"}},
+        {"dialect": "EGY", "duration_sec": 1800.0, "audio": {"bytes": b"x"}},
+        {"dialect": "EGY", "duration_sec": 1800.0, "audio": {"bytes": b"x"}},
+        {"dialect": "IRA", "duration_sec": 1800.0, "audio": {"bytes": b"x"}},
+        {"dialect": "IRA", "duration_sec": 1800.0, "audio": {"bytes": b"x"}},
+    ]
+
+    buckets = collect_balanced_dialects(
+        stream,
+        hours_per_dialect=0.5,
+        target_dialects=[DialectCode.EGY, DialectCode.IRQ],
+        require_multi_dialect=True,
+    )
+
+    assert set(buckets.keys()) == {"EGY", "IRQ"}
+    assert len(buckets["EGY"]) == 1
+    assert len(buckets["IRQ"]) == 1
+
+
+def test_collect_balanced_dialects_raises_if_stream_has_only_one_dialect():
+    single_dialect_stream = [
+        {"dialect": "BAH", "duration_sec": 1800.0, "audio": {"bytes": b"x"}}
+        for _ in range(5)
+    ]
+
+    with pytest.raises(RuntimeError):
+        collect_balanced_dialects(
+            single_dialect_stream,
+            hours_per_dialect=0.5,
+            require_multi_dialect=True,
+        )
