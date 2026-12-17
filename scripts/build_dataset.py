@@ -382,8 +382,12 @@ def main() -> None:
                 require_text=True,
                 text_keys=("transcription", "text"),
             )
+            cfg_rows: list[dict[str, Any]] = []
             for rows in cfg_buckets.values():
-                all_rows.extend(_normalize_rows_strict(rows))
+                cfg_rows.extend(_normalize_rows_strict(rows))
+            hrs = sum(float(r.get("duration_sec", 0.0)) for r in cfg_rows) / 3600.0
+            print(f"  Casablanca {cfg}: {len(cfg_rows)} rows ({hrs:.2f}h)", flush=True)
+            all_rows.extend(cfg_rows)
 
         counts = dict(sorted(Counter(r["dialect"] for r in all_rows).items()))
         if len(counts) < 6:
